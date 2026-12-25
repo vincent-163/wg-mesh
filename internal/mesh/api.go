@@ -47,19 +47,21 @@ type StatusSnapshot struct {
 	TLSActiveConns     int          `json:"tls_active_conns,omitempty"`
 	TLSAcceptedConns   uint64       `json:"tls_accepted_conns,omitempty"`
 	TLSFallbackConns   uint64       `json:"tls_fallback_conns,omitempty"`
-	TLSDroppedTailPkts uint64       `json:"tls_dropped_tail_packets,omitempty"`
-	TLSDroppedStalePkts uint64      `json:"tls_dropped_stale_packets,omitempty"`
-	Peers              []PeerStatus `json:"peers"`
-	Conflicts          int          `json:"conflicts"`
+	TLSDroppedTailPkts   uint64       `json:"tls_dropped_tail_packets,omitempty"`
+	TLSDroppedStalePkts  uint64       `json:"tls_dropped_stale_packets,omitempty"`
+	MetricsFastWindowSec int          `json:"metrics_fast_window_sec,omitempty"`
+	MetricsSlowWindowSec int          `json:"metrics_slow_window_sec,omitempty"`
+	Peers                []PeerStatus `json:"peers"`
+	Conflicts            int          `json:"conflicts"`
 }
 
 type DirectPathStatus struct {
-	Key             string `json:"key"`
-	Transport       string `json:"transport"` // "udp" or "tls"
-	Endpoint        string `json:"endpoint"`
-	Primary         bool   `json:"primary"`
-	Proven          bool   `json:"proven"`
-	Unstable        bool   `json:"unstable,omitempty"`
+	Key             string  `json:"key"`
+	Transport       string  `json:"transport"` // "udp" or "tls"
+	Endpoint        string  `json:"endpoint"`
+	Primary         bool    `json:"primary"`
+	Proven          bool    `json:"proven"`
+	Unstable        bool    `json:"unstable,omitempty"`
 	LargeOK         bool    `json:"large_ok"`
 	AgeSeconds      int64   `json:"age_seconds"`
 	RTTMs           int64   `json:"rtt_ms"`
@@ -67,11 +69,13 @@ type DirectPathStatus struct {
 	FastLossPct     float64 `json:"fast_loss_pct,omitempty"`
 	SlowLossPct     float64 `json:"slow_loss_pct,omitempty"`
 	EffRTTMs        int64   `json:"eff_rtt_ms,omitempty"`
+	BwFastBps       uint64  `json:"bw_fast_bps,omitempty"`
+	BwSlowBps       uint64  `json:"bw_slow_bps,omitempty"`
 	TxBytes         uint64  `json:"tx_bytes"`
-	RxBytes         uint64 `json:"rx_bytes"`
-	ConsecDataBytes uint64 `json:"consec_data_bytes"`
-	ConsecDataPkts  uint64 `json:"consec_data_pkts"`
-	FailStreak      int    `json:"fail_streak,omitempty"`
+	RxBytes         uint64  `json:"rx_bytes"`
+	ConsecDataBytes uint64  `json:"consec_data_bytes"`
+	ConsecDataPkts  uint64  `json:"consec_data_pkts"`
+	FailStreak      int     `json:"fail_streak,omitempty"`
 }
 
 type PeerStatus struct {
@@ -88,20 +92,30 @@ type PeerStatus struct {
 	TLSEndpoints    []string           `json:"tls_endpoints,omitempty"`
 	TLSSNI          string             `json:"tls_sni,omitempty"`
 	DirectPaths     []DirectPathStatus `json:"direct_paths,omitempty"`
-	DirectReachable bool     `json:"direct_reachable"`
-	DirectRTTMs     int64    `json:"direct_rtt_ms"`
-	DirectLossPct   float64  `json:"direct_loss_pct,omitempty"`
-	DirectEffRTTMs  int64    `json:"direct_eff_rtt_ms,omitempty"`
-	RelayVia        string   `json:"relay_via,omitempty"`
-	RelayPath       []string `json:"relay_path,omitempty"`
-	RelayRTTMs      int64    `json:"relay_rtt_ms,omitempty"`
-	RelayLossPct    float64  `json:"relay_loss_pct,omitempty"`
-	RelayEffRTTMs   int64    `json:"relay_eff_rtt_ms,omitempty"`
-	WGHandshakeAgo  string `json:"wg_handshake_ago,omitempty"`
-	WGRxBytes       uint64 `json:"wg_rx_bytes"`
-	WGTxBytes       uint64 `json:"wg_tx_bytes"`
-	LinkSwitchCount int    `json:"link_switch_count"`
-	LastSeenAgo     string `json:"last_seen_ago"`
+	DirectReachable   bool     `json:"direct_reachable"`
+	DirectRTTMs       int64    `json:"direct_rtt_ms"`
+	DirectLossPct     float64  `json:"direct_loss_pct,omitempty"`
+	DirectLossFastPct float64  `json:"direct_loss_fast_pct,omitempty"`
+	DirectLossSlowPct float64  `json:"direct_loss_slow_pct,omitempty"`
+	DirectEffRTTMs    int64    `json:"direct_eff_rtt_ms,omitempty"`
+	RelayVia          string   `json:"relay_via,omitempty"`
+	RelayPath         []string `json:"relay_path,omitempty"`
+	RelayRTTMs        int64    `json:"relay_rtt_ms,omitempty"`
+	RelayLossPct      float64  `json:"relay_loss_pct,omitempty"`
+	RelayLossFastPct  float64  `json:"relay_loss_fast_pct,omitempty"`
+	RelayLossSlowPct  float64  `json:"relay_loss_slow_pct,omitempty"`
+	RelayEffRTTMs     int64    `json:"relay_eff_rtt_ms,omitempty"`
+	WGHandshakeAgo    string   `json:"wg_handshake_ago,omitempty"`
+	WGRxBytes         uint64   `json:"wg_rx_bytes"`
+	WGTxBytes         uint64   `json:"wg_tx_bytes"`
+	WGRxBwFastBps     uint64   `json:"wg_rx_bw_fast_bps,omitempty"`
+	WGTxBwFastBps     uint64   `json:"wg_tx_bw_fast_bps,omitempty"`
+	WGRxBwSlowBps     uint64   `json:"wg_rx_bw_slow_bps,omitempty"`
+	WGTxBwSlowBps     uint64   `json:"wg_tx_bw_slow_bps,omitempty"`
+	LinkBwFastBps     uint64   `json:"link_bw_fast_bps,omitempty"`
+	LinkBwSlowBps     uint64   `json:"link_bw_slow_bps,omitempty"`
+	LinkSwitchCount   int      `json:"link_switch_count"`
+	LastSeenAgo       string   `json:"last_seen_ago"`
 }
 
 func (e *Engine) startLocalAPI(ctx context.Context) error {

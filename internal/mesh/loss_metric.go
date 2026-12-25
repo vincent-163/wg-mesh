@@ -6,11 +6,13 @@ import (
 )
 
 const (
-	// Dual-window continuous-time EWMA loss estimator time constants:
-	//   - Fast window (tau=15s): catches sudden ~5-20s burst degradation within 1-2 probe intervals.
-	//   - Slow window (tau=60s): tracks steady-state 60s loss and prevents premature ping-pong recovery.
+	// Dual-window continuous-time EWMA loss & bandwidth estimator time constants:
+	//   - Fast window (tau=15s): catches sudden ~5-20s burst degradation / traffic bursts within 1-2 ticks.
+	//   - Slow window (tau=60s): tracks steady-state 60s loss/bandwidth and prevents premature ping-pong recovery.
 	lossFastTauSec          = 15.0
 	lossSlowTauSec          = 60.0
+	bwFastTauSec            = 15.0
+	bwSlowTauSec            = 60.0
 	lossFastBlendWeight     = 0.65
 	lossSlowBlendWeight     = 0.35
 	lossMinEffectiveSamples = 2.0
@@ -265,4 +267,114 @@ func combinePathLoss(hopLosses ...float64) float64 {
 		return 1
 	}
 	return out
+}
+
+func clampLossBP(bp uint16) uint16 {
+	if bp > 10000 {
+		return 10000
+	}
+	return bp
+}
+
+// ewmaRateWindow implements a continuous-time exponentially weighted moving average of
+// throughput in bytes/second using time constant tauSec:
+//
+//	r(t) = r(t_prev) * exp(-dt / tau) + (deltaBytes / dt) * (1 - exp(-dt / tau))
+type ewmaRateWindow struct {
+	tauSec     float64
+	rateBps    float64
+	lastUpdate time.Time
+}
+
+func (w *ewmaRateWindow) observeDelta(deltaBytes uint64, dtSec float64, now time.Time) {
+	if dtSec <= 0 {
+		return
+	}
+	if w.tauSec <= 0 {
+		w.tauSec = bwSlowTauSec
+	}
+	effDt := dtSec
+	if effDt < 0.25 {
+		effDt = 0.25
+	}
+	instRate := float64(deltaBytes) / effDt
+	decay := math.Exp(-dtSec / w.tauSec)
+	w.rateBps = w.rateBps*decay + instRate*(1.0-decay)
+	if w.rateBps < 0.5 && deltaBytes == 0 {
+		w.rateBps = 0
+	}
+	w.lastUpdate = now
+}
+
+func (w *ewmaRateWindow) rateAt(now time.Time) uint64 {
+	if w.rateBps <= 0 || w.lastUpdate.IsZero() {
+		return 0
+	}
+	tau := w.tauSec
+	if tau <= 0 {
+		tau = bwSlowTauSec
+	}
+	r := w.rateBps
+	if !now.IsZero() {
+		dt := now.Sub(w.lastUpdate).Seconds()
+		if dt > 0 {
+			r *= math.Exp(-dt / tau)
+		}
+	}
+	if r < 1.0 || math.IsNaN(r) || math.IsInf(r, 0) {
+		return 0
+	}
+	return uint64(math.Round(r))
+}
+
+func (w *ewmaRateWindow) reset() {
+	w.rateBps = 0
+	w.lastUpdate = time.Time{}
+}
+
+// bwTracker combines fast (15s) and slow (60s) continuous-time EWMA bandwidth estimators (bytes/sec).
+// Zero value is immediately usable.
+type bwTracker struct {
+	fast ewmaRateWindow
+	slow ewmaRateWindow
+}
+
+func (bt *bwTracker) ensureInit() {
+	if bt.fast.tauSec <= 0 {
+		bt.fast.tauSec = bwFastTauSec
+	}
+	if bt.slow.tauSec <= 0 {
+		bt.slow.tauSec = bwSlowTauSec
+	}
+}
+
+func (bt *bwTracker) observeDelta(deltaBytes uint64, dtSec float64, now time.Time) {
+	if bt == nil || dtSec <= 0 {
+		return
+	}
+	bt.ensureInit()
+	bt.fast.observeDelta(deltaBytes, dtSec, now)
+	bt.slow.observeDelta(deltaBytes, dtSec, now)
+}
+
+func (bt *bwTracker) fastRateAt(now time.Time) uint64 {
+	if bt == nil {
+		return 0
+	}
+	return bt.fast.rateAt(now)
+}
+
+func (bt *bwTracker) slowRateAt(now time.Time) uint64 {
+	if bt == nil {
+		return 0
+	}
+	return bt.slow.rateAt(now)
+}
+
+func (bt *bwTracker) reset() {
+	if bt == nil {
+		return
+	}
+	bt.fast.reset()
+	bt.slow.reset()
 }

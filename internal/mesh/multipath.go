@@ -58,6 +58,9 @@ type directPath struct {
 	pendingLarge     map[uint64]pendingPing
 	lossCountedPings map[uint64]struct{}
 	loss             lossTracker
+	bw               bwTracker
+	lastBwBytes      uint64
+	lastBwAt         time.Time
 }
 
 func directPathKey(src *net.UDPAddr, tlsChanID string) string {

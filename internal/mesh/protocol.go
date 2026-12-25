@@ -111,8 +111,12 @@ type GossipPeer struct {
 	MultiHopCap        bool     `json:"multi_hop_cap,omitempty"`
 	LANEndpoints       []string `json:"lan_endpoints,omitempty"`
 	WGPort             uint16   `json:"wg_port,omitempty"`
-	DirectRTTMs        int64    `json:"direct_rtt_ms,omitempty"`     // RTT from sender to this peer (>0 means sender can relay to it!)
-	DirectLossBP       uint16   `json:"direct_loss_bp,omitempty"`    // EWMA loss rate in basis points (0..10000 => 0..100%)
+	DirectRTTMs        int64    `json:"direct_rtt_ms,omitempty"`         // RTT from sender to this peer (>0 means sender can relay to it!)
+	DirectLossBP       uint16   `json:"direct_loss_bp,omitempty"`        // EWMA blended loss rate in basis points (0..10000 => 0..100%)
+	DirectLossFastBP   uint16   `json:"direct_loss_fast_bp,omitempty"`   // Fast-window (15s) EWMA loss BP
+	DirectLossSlowBP   uint16   `json:"direct_loss_slow_bp,omitempty"`   // Slow-window (60s) EWMA loss BP
+	DirectBwFastBps    uint64   `json:"direct_bw_fast_bps,omitempty"`    // Fast-window (15s) EWMA link bandwidth (bytes/sec)
+	DirectBwSlowBps    uint64   `json:"direct_bw_slow_bps,omitempty"`    // Slow-window (60s) EWMA link bandwidth (bytes/sec)
 	DirectReachable    bool     `json:"direct_reachable,omitempty"`
 	TLSEndpoints       []string `json:"tls_endpoints,omitempty"`
 	TLSSNI             string   `json:"tls_sni,omitempty"`
@@ -120,10 +124,14 @@ type GossipPeer struct {
 
 // LSAEdge advertises a measured direct neighbor link from NodeLSA.OriginPub to PeerPub.
 type LSAEdge struct {
-	PeerPub string `json:"p"`
-	RTTMs   int64  `json:"r"`
-	LossBP  uint16 `json:"l,omitempty"` // EWMA loss in basis points (0..10000 => 0.00%..100.00%)
-	NAT     bool   `json:"n,omitempty"`
+	PeerPub    string `json:"p"`
+	RTTMs      int64  `json:"r"`
+	LossBP     uint16 `json:"l,omitempty"`  // EWMA blended loss in basis points (0..10000 => 0.00%..100.00%)
+	LossFastBP uint16 `json:"lf,omitempty"` // Fast-window (15s) EWMA loss BP
+	LossSlowBP uint16 `json:"ls,omitempty"` // Slow-window (60s) EWMA loss BP
+	BwFastBps  uint64 `json:"bf,omitempty"` // Fast-window (15s) EWMA link bandwidth (bytes/sec)
+	BwSlowBps  uint64 `json:"bs,omitempty"` // Slow-window (60s) EWMA link bandwidth (bytes/sec)
+	NAT        bool   `json:"n,omitempty"`
 }
 
 // NodeLSA is a compact link-state advertisement flooded in MsgPeerExchange for multi-hop Dijkstra relay routing.

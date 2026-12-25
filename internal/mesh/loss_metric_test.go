@@ -465,3 +465,162 @@ func TestTopologySnapshot_LossAwareShortestPath(t *testing.T) {
 		t.Fatalf("expected current direct route to expose loss >=20%% and effRTT >200ms, got: %+v", rt)
 	}
 }
+
+func TestBwTracker_DualWindowAndDecay(t *testing.T) {
+	var bt bwTracker
+	t0 := time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)
+
+	if bt.fastRateAt(t0) != 0 || bt.slowRateAt(t0) != 0 {
+		t.Fatalf("expected zero initial rate")
+	}
+
+	// Sustained 1 MiB/s for 32s (8 ticks of 4s)
+	ts := t0
+	for i := 0; i < 8; i++ {
+		ts = ts.Add(4 * time.Second)
+		bt.observeDelta(4*1024*1024, 4.0, ts)
+	}
+	fast1 := bt.fastRateAt(ts)
+	slow1 := bt.slowRateAt(ts)
+	// After 32s at 1 MiB/s: fast (tau=15s) should be ~88% (~924 KiB/s), slow (tau=60s) ~41% (~433 KiB/s).
+	if fast1 < 800*1024 || fast1 > 1050*1024 {
+		t.Fatalf("unexpected fast EWMA after 32s @ 1MiB/s: %d B/s", fast1)
+	}
+	if slow1 < 350*1024 || slow1 > 550*1024 || slow1 >= fast1 {
+		t.Fatalf("expected slow EWMA < fast EWMA during ramp-up, got fast=%d slow=%d", fast1, slow1)
+	}
+
+	// Continue to steady state (~300s): both should converge near 1 MiB/s.
+	for i := 0; i < 75; i++ {
+		ts = ts.Add(4 * time.Second)
+		bt.observeDelta(4*1024*1024, 4.0, ts)
+	}
+	fastSteady := bt.fastRateAt(ts)
+	slowSteady := bt.slowRateAt(ts)
+	if fastSteady < 1000*1024 || fastSteady > 1060*1024 || slowSteady < 980*1024 || slowSteady > 1060*1024 {
+		t.Fatalf("expected steady-state ~1MiB/s, got fast=%d slow=%d", fastSteady, slowSteady)
+	}
+
+	// Sudden traffic stop for 20s: fast decays much more than slow.
+	for i := 0; i < 5; i++ {
+		ts = ts.Add(4 * time.Second)
+		bt.observeDelta(0, 4.0, ts)
+	}
+	fastAfterIdle := bt.fastRateAt(ts)
+	slowAfterIdle := bt.slowRateAt(ts)
+	if fastAfterIdle >= slowAfterIdle {
+		t.Fatalf("expected fast window to decay faster than slow window after idle, got fast=%d slow=%d", fastAfterIdle, slowAfterIdle)
+	}
+	// Read-time decay without further ticks
+	if bt.fastRateAt(ts.Add(30*time.Second)) >= fastAfterIdle {
+		t.Fatalf("expected read-time decay after 30s idle")
+	}
+}
+
+func TestTopologySnapshot_FastSlowBwAndLoss(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:        psk,
+		Hostname:   "bw-topo-node",
+		Subnet:     "192.168.37.0/24",
+		StateDir:   t.TempDir(),
+		DryRunWG:   true,
+		AllowRelay: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	pubA := makeTestKey(81)
+	pubB := makeTestKey(82)
+	_, _, _ = eng.reg.Register("192.168.37.9", pubA, "ali", 51830, "59.110.138.44:51830", "59.110.138.44:51831", true)
+	_, _, _ = eng.reg.Register("192.168.37.28", pubB, "tokyo", 51830, "101.32.101.46:51830", "101.32.101.46:51831", true)
+
+	dummySess := &crypto.TransportSession{IsPQFull: true}
+	addrA := &net.UDPAddr{IP: net.ParseIP("59.110.138.44"), Port: 51831}
+
+	eng.mu.Lock()
+	eng.localIP = netip.MustParseAddr("192.168.37.25")
+	psA := eng.getOrCreatePeerLocked(pubA)
+	psA.ip = "192.168.37.9"
+	psA.hostname = "ali"
+	psA.linkMode = "direct"
+	psA.directRTTMs = 28
+	psA.lastDirectPong = now
+	psA.lastSeen = now
+	psA.directSession = &activeSession{sess: dummySess, remoteAddr: addrA, isDirect: true, lastUsed: now}
+
+	// Simulate recent burst loss (clean for 60s, then 3 drops in last 12s => fast > slow).
+	ts := now.Add(-72 * time.Second)
+	for i := 0; i < 15; i++ {
+		psA.directLoss.observe(false, smallProbeLossWeight, ts)
+		ts = ts.Add(4 * time.Second)
+	}
+	for i := 0; i < 3; i++ {
+		psA.directLoss.observe(true, smallProbeLossWeight, ts)
+		ts = ts.Add(4 * time.Second)
+	}
+	// Simulate recent bandwidth burst on linkBw & wgRxBw.
+	psA.linkBw.observeDelta(2*1024*1024, 4.0, now)
+	psA.wgRxBw.observeDelta(1*1024*1024, 4.0, now)
+
+	// Ingest a peer-to-peer LSA carrying fast/slow loss & bandwidth (ali <-> tokyo).
+	eng.ingestLSAsLocked([]NodeLSA{
+		{
+			OriginPub:   pubA.Base64(),
+			Seq:         1,
+			AllowRelay:  true,
+			MultiHopCap: true,
+			Edges: []LSAEdge{
+				{
+					PeerPub:    pubB.Base64(),
+					RTTMs:      45,
+					LossBP:     600,
+					LossFastBP: 1200,
+					LossSlowBP: 350,
+					BwFastBps:  500000,
+					BwSlowBps:  250000,
+				},
+			},
+		},
+	}, now)
+	eng.mu.Unlock()
+
+	snap := eng.Topology()
+	if snap.MetricsFastWindowSec != 15 || snap.MetricsSlowWindowSec != 60 {
+		t.Fatalf("expected 15s/60s window metadata, got %d/%d", snap.MetricsFastWindowSec, snap.MetricsSlowWindowSec)
+	}
+
+	// Verify local peer route has fast > slow loss and fast > slow bandwidth.
+	var rtA PeerRouteInfo
+	for _, r := range snap.PeerRoutes {
+		if r.IP == "192.168.37.9" {
+			rtA = r
+		}
+	}
+	if rtA.CurrentLossFastPct <= rtA.CurrentLossSlowPct || rtA.CurrentLossFastPct < 10.0 {
+		t.Fatalf("expected fast loss > slow loss on burst, got fast=%.1f slow=%.1f", rtA.CurrentLossFastPct, rtA.CurrentLossSlowPct)
+	}
+	if rtA.CurrentBwFastBps <= rtA.CurrentBwSlowBps || rtA.CurrentBwFastBps == 0 {
+		t.Fatalf("expected fast bw > slow bw on burst, got fast=%d slow=%d", rtA.CurrentBwFastBps, rtA.CurrentBwSlowBps)
+	}
+
+	// Verify peer-to-peer LSA edge preserves distinct fast/slow loss and bandwidth.
+	foundP2P := false
+	for _, ed := range snap.PeerEdges {
+		if (ed.FromIP == "192.168.37.9" && ed.ToIP == "192.168.37.28") ||
+			(ed.FromIP == "192.168.37.28" && ed.ToIP == "192.168.37.9") {
+			foundP2P = true
+			if ed.LossFastPct != 12.0 || ed.LossSlowPct != 3.5 || ed.BwFastBps != 500000 || ed.BwSlowBps != 250000 {
+				t.Fatalf("unexpected P2P edge fast/slow metrics: %+v", ed)
+			}
+		}
+	}
+	if !foundP2P {
+		t.Fatalf("expected P2P edge between .9 and .28 in TopologySnapshot")
+	}
+}

@@ -25,10 +25,14 @@ const (
 )
 
 type storedLSAEdge struct {
-	peerPub crypto.Key
-	rttMs   int64
-	lossBP  uint16 // EWMA loss rate in basis points (0..10000 => 0.00%..100.00%)
-	nat     bool
+	peerPub    crypto.Key
+	rttMs      int64
+	lossBP     uint16 // EWMA blended loss rate in basis points (0..10000 => 0.00%..100.00%)
+	lossFastBP uint16 // Fast-window (15s) EWMA loss BP
+	lossSlowBP uint16 // Slow-window (60s) EWMA loss BP
+	bwFastBps  uint64 // Fast-window (15s) EWMA link bandwidth (bytes/sec)
+	bwSlowBps  uint64 // Slow-window (60s) EWMA link bandwidth (bytes/sec)
+	nat        bool
 }
 
 type storedLSA struct {
@@ -116,11 +120,16 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 			ps.directLargeFailStreak >= largeProbeFailThreshold || ps.directRTTMs <= 0 {
 			continue
 		}
+		blendedLoss, fastLoss, slowLoss := e.peerDirectLossAllLocked(ps)
 		edges = append(edges, storedLSAEdge{
-			peerPub: pk,
-			rttMs:   ps.directRTTMs,
-			lossBP:  e.peerDirectLossBPLocked(ps),
-			nat:     ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr),
+			peerPub:    pk,
+			rttMs:      ps.directRTTMs,
+			lossBP:     lossFloatToBP(blendedLoss),
+			lossFastBP: lossFloatToBP(fastLoss),
+			lossSlowBP: lossFloatToBP(slowLoss),
+			bwFastBps:  ps.linkBw.fastRateAt(now),
+			bwSlowBps:  ps.linkBw.slowRateAt(now),
+			nat:        ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr),
 		})
 	}
 	sort.Slice(edges, func(i, j int) bool {
@@ -220,15 +229,23 @@ func (e *Engine) ingestLSAsLocked(incoming []NodeLSA, now time.Time) {
 			if rtt > 10000 {
 				rtt = 10000
 			}
-			lossBP := re.LossBP
-			if lossBP > 10000 {
-				lossBP = 10000
+			lossBP := clampLossBP(re.LossBP)
+			lossFastBP := clampLossBP(re.LossFastBP)
+			lossSlowBP := clampLossBP(re.LossSlowBP)
+			if lossBP > 0 && lossFastBP == 0 && lossSlowBP == 0 {
+				// Backward compatibility with peers that only send blended LossBP
+				lossFastBP = lossBP
+				lossSlowBP = lossBP
 			}
 			edges = append(edges, storedLSAEdge{
-				peerPub: epk,
-				rttMs:   rtt,
-				lossBP:  lossBP,
-				nat:     re.NAT,
+				peerPub:    epk,
+				rttMs:      rtt,
+				lossBP:     lossBP,
+				lossFastBP: lossFastBP,
+				lossSlowBP: lossSlowBP,
+				bwFastBps:  re.BwFastBps,
+				bwSlowBps:  re.BwSlowBps,
+				nat:        re.NAT,
 			})
 		}
 
@@ -259,10 +276,14 @@ func (e *Engine) buildLSABatchesLocked(now time.Time) []*ControlMsg {
 		wEdges := make([]LSAEdge, 0, len(lsa.edges))
 		for _, ed := range lsa.edges {
 			wEdges = append(wEdges, LSAEdge{
-				PeerPub: ed.peerPub.Base64(),
-				RTTMs:   ed.rttMs,
-				LossBP:  ed.lossBP,
-				NAT:     ed.nat,
+				PeerPub:    ed.peerPub.Base64(),
+				RTTMs:      ed.rttMs,
+				LossBP:     ed.lossBP,
+				LossFastBP: ed.lossFastBP,
+				LossSlowBP: ed.lossSlowBP,
+				BwFastBps:  ed.bwFastBps,
+				BwSlowBps:  ed.bwSlowBps,
+				NAT:        ed.nat,
 			})
 		}
 		wireLSAs = append(wireLSAs, NodeLSA{
@@ -293,9 +314,27 @@ func (e *Engine) buildLSABatchesLocked(now time.Time) []*ControlMsg {
 	var cur []NodeLSA
 	curBudget := 0
 	for _, lsa := range wireLSAs {
-		// Approximate JSON size: ~120B header + ~85B per edge (including optional loss_bp).
-		est := 120 + len(lsa.Edges)*85
-		if len(cur) > 0 && (curBudget+est > 900 || len(cur) >= 2) {
+		// Approximate JSON size: ~120B header + per-edge base ~70B plus optional loss/bw fields.
+		est := 120
+		for _, ed := range lsa.Edges {
+			est += 72
+			if ed.LossBP > 0 {
+				est += 9
+			}
+			if ed.LossFastBP > 0 {
+				est += 10
+			}
+			if ed.LossSlowBP > 0 {
+				est += 10
+			}
+			if ed.BwFastBps > 0 {
+				est += 16
+			}
+			if ed.BwSlowBps > 0 {
+				est += 16
+			}
+		}
+		if len(cur) > 0 && (curBudget+est > 920 || len(cur) >= 2) {
 			batches = append(batches, &ControlMsg{
 				Type: MsgPeerExchange,
 				LSAs: cur,
@@ -860,21 +899,91 @@ func (e *Engine) estimateRelayPathMetricsLocked(targetPub crypto.Key, relayPath 
 	return totalRTT, totalScore, pathLoss
 }
 
-// peerDirectLossRateLocked returns the effective EWMA loss rate [0, 1] of peer ps's primary direct link.
-func (e *Engine) peerDirectLossRateLocked(ps *peerState) float64 {
+// peerDirectLossAllLocked returns (blended, fast, slow) EWMA loss rates in [0, 1] for peer ps's
+// primary direct link.
+func (e *Engine) peerDirectLossAllLocked(ps *peerState) (blended, fast, slow float64) {
 	if ps == nil {
-		return 0
+		return 0, 0, 0
 	}
 	if ps.directSession != nil && ps.directPaths != nil {
 		if dp := ps.directPaths[directPathKeyForSession(ps.directSession)]; dp != nil && dp.loss.hasSamples() {
-			return dp.loss.rate()
+			return dp.loss.rate(), dp.loss.fastRate(), dp.loss.slowRate()
 		}
 	}
-	return ps.directLoss.rate()
+	return ps.directLoss.rate(), ps.directLoss.fastRate(), ps.directLoss.slowRate()
+}
+
+// peerDirectLossRateLocked returns the effective EWMA loss rate [0, 1] of peer ps's primary direct link.
+func (e *Engine) peerDirectLossRateLocked(ps *peerState) float64 {
+	blended, _, _ := e.peerDirectLossAllLocked(ps)
+	return blended
 }
 
 func (e *Engine) peerDirectLossBPLocked(ps *peerState) uint16 {
 	return lossFloatToBP(e.peerDirectLossRateLocked(ps))
+}
+
+// estimateRelayPathWindowLossLocked computes end-to-end (fastLoss, slowLoss) in [0, 1] along
+// relayPath [R1, ..., Rk] -> targetPub using per-edge fast/slow loss metrics (falling back to blended loss).
+func (e *Engine) estimateRelayPathWindowLossLocked(targetPub crypto.Key, relayPath []crypto.Key, now time.Time) (fastLoss, slowLoss float64) {
+	if len(relayPath) == 0 {
+		return 0, 0
+	}
+	ps := e.peers[targetPub]
+	survFast, survSlow := 1.0, 1.0
+	if rps, ok := e.peers[relayPath[0]]; ok && rps != nil {
+		_, f1, s1 := e.peerDirectLossAllLocked(rps)
+		survFast *= (1.0 - f1)
+		survSlow *= (1.0 - s1)
+	}
+	for i := 0; i < len(relayPath); i++ {
+		var next crypto.Key
+		isFinal := i+1 == len(relayPath)
+		if !isFinal {
+			next = relayPath[i+1]
+		} else {
+			next = targetPub
+		}
+		var hf, hs float64
+		foundEdge := false
+		if lsa, ok := e.lsas[relayPath[i]]; ok && lsa != nil && now.Sub(lsa.receivedAt) <= lsaTTL {
+			for _, ed := range lsa.edges {
+				if ed.peerPub == next && ed.rttMs > 0 {
+					if ed.lossFastBP > 0 || ed.lossSlowBP > 0 {
+						hf = lossBPToFloat(ed.lossFastBP)
+						hs = lossBPToFloat(ed.lossSlowBP)
+					} else {
+						hf = lossBPToFloat(ed.lossBP)
+						hs = hf
+					}
+					foundEdge = true
+					break
+				}
+			}
+		}
+		if !foundEdge && len(relayPath) == 1 && isFinal && ps != nil {
+			if rc, okRC := ps.relayCandidates[relayPath[0]]; okRC && rc.rttMs > 0 {
+				if rc.lossFastBP > 0 || rc.lossSlowBP > 0 {
+					hf = lossBPToFloat(rc.lossFastBP)
+					hs = lossBPToFloat(rc.lossSlowBP)
+				} else {
+					hf = lossBPToFloat(rc.lossBP)
+					hs = hf
+				}
+			}
+		}
+		survFast *= (1.0 - hf)
+		survSlow *= (1.0 - hs)
+	}
+	fastLoss = 1.0 - survFast
+	slowLoss = 1.0 - survSlow
+	if fastLoss < 0 {
+		fastLoss = 0
+	}
+	if slowLoss < 0 {
+		slowLoss = 0
+	}
+	return fastLoss, slowLoss
 }
 
 func (e *Engine) recordInboundMultiHopPathLocked(remotePub crypto.Key, relays []crypto.Key, now time.Time) {

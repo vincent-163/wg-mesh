@@ -31,23 +31,33 @@ type PeerRouteInfo struct {
 	BehindNAT       bool     `json:"behind_nat,omitempty"`
 	AllowRelay      bool     `json:"allow_relay,omitempty"`
 	MultiHopCap     bool     `json:"multi_hop_cap,omitempty"`
-	CurrentMode      string   `json:"current_mode"`
-	CurrentRTTMs     int64    `json:"current_rtt_ms"`
-	CurrentLossPct   float64  `json:"current_loss_pct,omitempty"`
-	CurrentEffRTTMs  int64    `json:"current_eff_rtt_ms,omitempty"`
-	CurrentPath      []string `json:"current_path"`
-	CurrentPathHost  []string `json:"current_path_host"`
-	BestRelayPath    []string `json:"best_relay_path,omitempty"`
-	BestRelayHost    []string `json:"best_relay_host,omitempty"`
-	BestRelayRTTMs   int64    `json:"best_relay_rtt_ms,omitempty"`
-	BestRelayLossPct float64  `json:"best_relay_loss_pct,omitempty"`
-	BestRelayScore   int64    `json:"best_relay_score_ms,omitempty"`
-	ShortestType     string   `json:"shortest_type"` // "direct", "direct-nat", "direct-tls", "relay", "offline"
-	ShortestRTTMs    int64    `json:"shortest_rtt_ms"`
-	ShortestLossPct  float64  `json:"shortest_loss_pct,omitempty"`
-	ShortestEffRTTMs int64    `json:"shortest_eff_rtt_ms,omitempty"`
-	ShortestPath     []string `json:"shortest_path"`
-	ShortestHosts    []string `json:"shortest_hosts"`
+	CurrentMode         string   `json:"current_mode"`
+	CurrentRTTMs        int64    `json:"current_rtt_ms"`
+	CurrentLossPct      float64  `json:"current_loss_pct,omitempty"`
+	CurrentLossFastPct  float64  `json:"current_loss_fast_pct,omitempty"`
+	CurrentLossSlowPct  float64  `json:"current_loss_slow_pct,omitempty"`
+	CurrentEffRTTMs     int64    `json:"current_eff_rtt_ms,omitempty"`
+	CurrentBwFastBps    uint64   `json:"current_bw_fast_bps,omitempty"`
+	CurrentBwSlowBps    uint64   `json:"current_bw_slow_bps,omitempty"`
+	CurrentRxBwFastBps  uint64   `json:"current_rx_bw_fast_bps,omitempty"`
+	CurrentTxBwFastBps  uint64   `json:"current_tx_bw_fast_bps,omitempty"`
+	CurrentRxBwSlowBps  uint64   `json:"current_rx_bw_slow_bps,omitempty"`
+	CurrentTxBwSlowBps  uint64   `json:"current_tx_bw_slow_bps,omitempty"`
+	CurrentPath         []string `json:"current_path"`
+	CurrentPathHost     []string `json:"current_path_host"`
+	BestRelayPath       []string `json:"best_relay_path,omitempty"`
+	BestRelayHost       []string `json:"best_relay_host,omitempty"`
+	BestRelayRTTMs      int64    `json:"best_relay_rtt_ms,omitempty"`
+	BestRelayLossPct    float64  `json:"best_relay_loss_pct,omitempty"`
+	BestRelayScore      int64    `json:"best_relay_score_ms,omitempty"`
+	ShortestType        string   `json:"shortest_type"` // "direct", "direct-nat", "direct-tls", "relay", "offline"
+	ShortestRTTMs       int64    `json:"shortest_rtt_ms"`
+	ShortestLossPct     float64  `json:"shortest_loss_pct,omitempty"`
+	ShortestLossFastPct float64  `json:"shortest_loss_fast_pct,omitempty"`
+	ShortestLossSlowPct float64  `json:"shortest_loss_slow_pct,omitempty"`
+	ShortestEffRTTMs    int64    `json:"shortest_eff_rtt_ms,omitempty"`
+	ShortestPath        []string `json:"shortest_path"`
+	ShortestHosts       []string `json:"shortest_hosts"`
 }
 
 // LSANodeSnapshot is a read-only view of a node's cached Link-State Advertisement.
@@ -63,36 +73,52 @@ type LSANodeSnapshot struct {
 	Edges       []LSAEdgeSnapshot `json:"edges"`
 }
 
-// LSAEdgeSnapshot represents a directed neighbor latency & loss advertised in a node's LSA.
+// LSAEdgeSnapshot represents a directed neighbor latency, loss & bandwidth advertised in a node's LSA.
 type LSAEdgeSnapshot struct {
-	PeerPub  string  `json:"peer_pub"`
-	PeerIP   string  `json:"peer_ip,omitempty"`
-	PeerHost string  `json:"peer_host,omitempty"`
-	RTTMs    int64   `json:"rtt_ms"`
-	LossPct  float64 `json:"loss_pct,omitempty"`
-	EffRTTMs int64   `json:"eff_rtt_ms,omitempty"`
-	NAT      bool    `json:"nat,omitempty"`
-}
-
-// TopologyEdge is a deduplicated peer-to-peer latency/loss edge derived passively from local
-// measurements, received LSAs, and 1-hop relay candidates.
-type TopologyEdge struct {
-	FromPub     string  `json:"from_pub"`
-	FromIP      string  `json:"from_ip,omitempty"`
-	FromHost    string  `json:"from_host,omitempty"`
-	ToPub       string  `json:"to_pub"`
-	ToIP        string  `json:"to_ip,omitempty"`
-	ToHost      string  `json:"to_host,omitempty"`
+	PeerPub     string  `json:"peer_pub"`
+	PeerIP      string  `json:"peer_ip,omitempty"`
+	PeerHost    string  `json:"peer_host,omitempty"`
 	RTTMs       int64   `json:"rtt_ms"`
-	RTTForward  int64   `json:"rtt_forward_ms,omitempty"`
-	RTTReverse  int64   `json:"rtt_reverse_ms,omitempty"`
 	LossPct     float64 `json:"loss_pct,omitempty"`
-	LossForward float64 `json:"loss_forward_pct,omitempty"`
-	LossReverse float64 `json:"loss_reverse_pct,omitempty"`
+	LossFastPct float64 `json:"loss_fast_pct,omitempty"`
+	LossSlowPct float64 `json:"loss_slow_pct,omitempty"`
+	BwFastBps   uint64  `json:"bw_fast_bps,omitempty"`
+	BwSlowBps   uint64  `json:"bw_slow_bps,omitempty"`
 	EffRTTMs    int64   `json:"eff_rtt_ms,omitempty"`
 	NAT         bool    `json:"nat,omitempty"`
-	Source      string  `json:"source"` // "local" | "lsa" | "relay_candidate"
-	AgeSeconds  int64   `json:"age_seconds"`
+}
+
+// TopologyEdge is a deduplicated peer-to-peer latency/loss/bandwidth edge derived passively from local
+// measurements, received LSAs, and 1-hop relay candidates.
+type TopologyEdge struct {
+	FromPub         string  `json:"from_pub"`
+	FromIP          string  `json:"from_ip,omitempty"`
+	FromHost        string  `json:"from_host,omitempty"`
+	ToPub           string  `json:"to_pub"`
+	ToIP            string  `json:"to_ip,omitempty"`
+	ToHost          string  `json:"to_host,omitempty"`
+	RTTMs           int64   `json:"rtt_ms"`
+	RTTForward      int64   `json:"rtt_forward_ms,omitempty"`
+	RTTReverse      int64   `json:"rtt_reverse_ms,omitempty"`
+	LossPct         float64 `json:"loss_pct,omitempty"`
+	LossForward     float64 `json:"loss_forward_pct,omitempty"`
+	LossReverse     float64 `json:"loss_reverse_pct,omitempty"`
+	LossFastPct     float64 `json:"loss_fast_pct,omitempty"`
+	LossFastForward float64 `json:"loss_fast_forward_pct,omitempty"`
+	LossFastReverse float64 `json:"loss_fast_reverse_pct,omitempty"`
+	LossSlowPct     float64 `json:"loss_slow_pct,omitempty"`
+	LossSlowForward float64 `json:"loss_slow_forward_pct,omitempty"`
+	LossSlowReverse float64 `json:"loss_slow_reverse_pct,omitempty"`
+	BwFastBps       uint64  `json:"bw_fast_bps,omitempty"`
+	BwFastForward   uint64  `json:"bw_fast_forward_bps,omitempty"`
+	BwFastReverse   uint64  `json:"bw_fast_reverse_bps,omitempty"`
+	BwSlowBps       uint64  `json:"bw_slow_bps,omitempty"`
+	BwSlowForward   uint64  `json:"bw_slow_forward_bps,omitempty"`
+	BwSlowReverse   uint64  `json:"bw_slow_reverse_bps,omitempty"`
+	EffRTTMs        int64   `json:"eff_rtt_ms,omitempty"`
+	NAT             bool    `json:"nat,omitempty"`
+	Source          string  `json:"source"` // "local" | "lsa" | "relay_candidate"
+	AgeSeconds      int64   `json:"age_seconds"`
 }
 
 // Topology returns a passive, side-effect-free snapshot of the mesh topology,
@@ -150,11 +176,13 @@ func (e *Engine) Topology() TopologySnapshot {
 	}
 	edgeMap := make(map[edgePairKey]*edgeAccum)
 
-	upsertDirectedEdge := func(fromPub, toPub string, rttMs int64, lossRate float64, nat bool, source string, ageSec int64, prio int) {
+	upsertDirectedEdge := func(fromPub, toPub string, rttMs int64, lossRate, lossFastRate, lossSlowRate float64, bwFastBps, bwSlowBps uint64, nat bool, source string, ageSec int64, prio int) {
 		if fromPub == "" || toPub == "" || fromPub == toPub || rttMs <= 0 {
 			return
 		}
 		lossPct := lossFloatToPct1(lossRate)
+		lossFastPct := lossFloatToPct1(lossFastRate)
+		lossSlowPct := lossFloatToPct1(lossSlowRate)
 		a, b := fromPub, toPub
 		forward := true
 		if a > b {
@@ -167,25 +195,37 @@ func (e *Engine) Topology() TopologySnapshot {
 			aIP, aHost := labelOf(a)
 			bIP, bHost := labelOf(b)
 			te := TopologyEdge{
-				FromPub:    a,
-				FromIP:     aIP,
-				FromHost:   aHost,
-				ToPub:      b,
-				ToIP:       bIP,
-				ToHost:     bHost,
-				RTTMs:      rttMs,
-				LossPct:    lossPct,
-				EffRTTMs:   effectiveEdgeCostMs(rttMs, lossRate),
-				NAT:        nat,
-				Source:     source,
-				AgeSeconds: ageSec,
+				FromPub:     a,
+				FromIP:      aIP,
+				FromHost:    aHost,
+				ToPub:       b,
+				ToIP:        bIP,
+				ToHost:      bHost,
+				RTTMs:       rttMs,
+				LossPct:     lossPct,
+				LossFastPct: lossFastPct,
+				LossSlowPct: lossSlowPct,
+				BwFastBps:   bwFastBps,
+				BwSlowBps:   bwSlowBps,
+				EffRTTMs:    effectiveEdgeCostMs(rttMs, lossRate),
+				NAT:         nat,
+				Source:      source,
+				AgeSeconds:  ageSec,
 			}
 			if forward {
 				te.RTTForward = rttMs
 				te.LossForward = lossPct
+				te.LossFastForward = lossFastPct
+				te.LossSlowForward = lossSlowPct
+				te.BwFastForward = bwFastBps
+				te.BwSlowForward = bwSlowBps
 			} else {
 				te.RTTReverse = rttMs
 				te.LossReverse = lossPct
+				te.LossFastReverse = lossFastPct
+				te.LossSlowReverse = lossSlowPct
+				te.BwFastReverse = bwFastBps
+				te.BwSlowReverse = bwSlowBps
 			}
 			edgeMap[k] = &edgeAccum{edge: te, prio: prio}
 			return
@@ -194,11 +234,19 @@ func (e *Engine) Topology() TopologySnapshot {
 			if acc.edge.RTTForward == 0 || prio > acc.prio || (prio == acc.prio && rttMs < acc.edge.RTTForward) {
 				acc.edge.RTTForward = rttMs
 				acc.edge.LossForward = lossPct
+				acc.edge.LossFastForward = lossFastPct
+				acc.edge.LossSlowForward = lossSlowPct
+				acc.edge.BwFastForward = bwFastBps
+				acc.edge.BwSlowForward = bwSlowBps
 			}
 		} else {
 			if acc.edge.RTTReverse == 0 || prio > acc.prio || (prio == acc.prio && rttMs < acc.edge.RTTReverse) {
 				acc.edge.RTTReverse = rttMs
 				acc.edge.LossReverse = lossPct
+				acc.edge.LossFastReverse = lossFastPct
+				acc.edge.LossSlowReverse = lossSlowPct
+				acc.edge.BwFastReverse = bwFastBps
+				acc.edge.BwSlowReverse = bwSlowBps
 			}
 		}
 		if nat {
@@ -211,21 +259,42 @@ func (e *Engine) Topology() TopologySnapshot {
 		if ageSec < acc.edge.AgeSeconds {
 			acc.edge.AgeSeconds = ageSec
 		}
+		maxF := func(x, y float64) float64 {
+			if x >= y {
+				return x
+			}
+			return y
+		}
+		maxU := func(x, y uint64) uint64 {
+			if x >= y {
+				return x
+			}
+			return y
+		}
 		// Canonical RTTMs: if both directions known, average (rounded); otherwise the known direction.
 		if acc.edge.RTTForward > 0 && acc.edge.RTTReverse > 0 {
 			acc.edge.RTTMs = (acc.edge.RTTForward + acc.edge.RTTReverse + 1) / 2
-			// Use worst-direction loss so asymmetric loss is never hidden by averaging.
-			if acc.edge.LossForward >= acc.edge.LossReverse {
-				acc.edge.LossPct = acc.edge.LossForward
-			} else {
-				acc.edge.LossPct = acc.edge.LossReverse
-			}
+			// Use worst-direction loss so asymmetric loss is never hidden by averaging,
+			// and max observed bidirectional link bandwidth across the two endpoints.
+			acc.edge.LossPct = maxF(acc.edge.LossForward, acc.edge.LossReverse)
+			acc.edge.LossFastPct = maxF(acc.edge.LossFastForward, acc.edge.LossFastReverse)
+			acc.edge.LossSlowPct = maxF(acc.edge.LossSlowForward, acc.edge.LossSlowReverse)
+			acc.edge.BwFastBps = maxU(acc.edge.BwFastForward, acc.edge.BwFastReverse)
+			acc.edge.BwSlowBps = maxU(acc.edge.BwSlowForward, acc.edge.BwSlowReverse)
 		} else if acc.edge.RTTForward > 0 {
 			acc.edge.RTTMs = acc.edge.RTTForward
 			acc.edge.LossPct = acc.edge.LossForward
+			acc.edge.LossFastPct = acc.edge.LossFastForward
+			acc.edge.LossSlowPct = acc.edge.LossSlowForward
+			acc.edge.BwFastBps = acc.edge.BwFastForward
+			acc.edge.BwSlowBps = acc.edge.BwSlowForward
 		} else {
 			acc.edge.RTTMs = acc.edge.RTTReverse
 			acc.edge.LossPct = acc.edge.LossReverse
+			acc.edge.LossFastPct = acc.edge.LossFastReverse
+			acc.edge.LossSlowPct = acc.edge.LossSlowReverse
+			acc.edge.BwFastBps = acc.edge.BwFastReverse
+			acc.edge.BwSlowBps = acc.edge.BwSlowReverse
 		}
 		acc.edge.EffRTTMs = effectiveEdgeCostMs(acc.edge.RTTMs, acc.edge.LossPct/100.0)
 	}
@@ -246,17 +315,23 @@ func (e *Engine) Topology() TopologySnapshot {
 		peerB64 := pk.Base64()
 		pIP, pHost := labelOf(peerB64)
 		nat := ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr)
-		loss := e.peerDirectLossRateLocked(ps)
+		loss, lossFast, lossSlow := e.peerDirectLossAllLocked(ps)
+		bwFast := ps.linkBw.fastRateAt(now)
+		bwSlow := ps.linkBw.slowRateAt(now)
 		localEdges = append(localEdges, LSAEdgeSnapshot{
-			PeerPub:  peerB64,
-			PeerIP:   pIP,
-			PeerHost: pHost,
-			RTTMs:    ps.directRTTMs,
-			LossPct:  lossFloatToPct1(loss),
-			EffRTTMs: effectiveEdgeCostMs(ps.directRTTMs, loss),
-			NAT:      nat,
+			PeerPub:     peerB64,
+			PeerIP:      pIP,
+			PeerHost:    pHost,
+			RTTMs:       ps.directRTTMs,
+			LossPct:     lossFloatToPct1(loss),
+			LossFastPct: lossFloatToPct1(lossFast),
+			LossSlowPct: lossFloatToPct1(lossSlow),
+			BwFastBps:   bwFast,
+			BwSlowBps:   bwSlow,
+			EffRTTMs:    effectiveEdgeCostMs(ps.directRTTMs, loss),
+			NAT:         nat,
 		})
-		upsertDirectedEdge(selfPubB64, peerB64, ps.directRTTMs, loss, nat, "local", int64(age.Seconds()), 3)
+		upsertDirectedEdge(selfPubB64, peerB64, ps.directRTTMs, loss, lossFast, lossSlow, bwFast, bwSlow, nat, "local", int64(age.Seconds()), 3)
 	}
 	sort.Slice(localEdges, func(i, j int) bool {
 		if localEdges[i].RTTMs != localEdges[j].RTTMs {
@@ -298,16 +373,26 @@ func (e *Engine) Topology() TopologySnapshot {
 			epB64 := ed.peerPub.Base64()
 			eIP, eHost := labelOf(epB64)
 			edLoss := lossBPToFloat(ed.lossBP)
+			edFastLoss := lossBPToFloat(ed.lossFastBP)
+			edSlowLoss := lossBPToFloat(ed.lossSlowBP)
+			if edLoss > 0 && edFastLoss == 0 && edSlowLoss == 0 {
+				edFastLoss = edLoss
+				edSlowLoss = edLoss
+			}
 			edges = append(edges, LSAEdgeSnapshot{
-				PeerPub:  epB64,
-				PeerIP:   eIP,
-				PeerHost: eHost,
-				RTTMs:    ed.rttMs,
-				LossPct:  lossFloatToPct1(edLoss),
-				EffRTTMs: effectiveEdgeCostMs(ed.rttMs, edLoss),
-				NAT:      ed.nat,
+				PeerPub:     epB64,
+				PeerIP:      eIP,
+				PeerHost:    eHost,
+				RTTMs:       ed.rttMs,
+				LossPct:     lossFloatToPct1(edLoss),
+				LossFastPct: lossFloatToPct1(edFastLoss),
+				LossSlowPct: lossFloatToPct1(edSlowLoss),
+				BwFastBps:   ed.bwFastBps,
+				BwSlowBps:   ed.bwSlowBps,
+				EffRTTMs:    effectiveEdgeCostMs(ed.rttMs, edLoss),
+				NAT:         ed.nat,
 			})
-			upsertDirectedEdge(origB64, epB64, ed.rttMs, edLoss, ed.nat, "lsa", ageSec, 2)
+			upsertDirectedEdge(origB64, epB64, ed.rttMs, edLoss, edFastLoss, edSlowLoss, ed.bwFastBps, ed.bwSlowBps, ed.nat, "lsa", ageSec, 2)
 		}
 		sort.Slice(edges, func(i, j int) bool {
 			if edges[i].RTTMs != edges[j].RTTMs {
@@ -352,7 +437,14 @@ func (e *Engine) Topology() TopologySnapshot {
 			if ageSec < 0 {
 				ageSec = 0
 			}
-			upsertDirectedEdge(rPub.Base64(), tB64, rc.rttMs, lossBPToFloat(rc.lossBP), false, "relay_candidate", ageSec, 1)
+			rcLoss := lossBPToFloat(rc.lossBP)
+			rcFast := lossBPToFloat(rc.lossFastBP)
+			rcSlow := lossBPToFloat(rc.lossSlowBP)
+			if rcLoss > 0 && rcFast == 0 && rcSlow == 0 {
+				rcFast = rcLoss
+				rcSlow = rcLoss
+			}
+			upsertDirectedEdge(rPub.Base64(), tB64, rc.rttMs, rcLoss, rcFast, rcSlow, rc.bwFastBps, rc.bwSlowBps, false, "relay_candidate", ageSec, 1)
 		}
 	}
 
@@ -540,7 +632,14 @@ func (e *Engine) Topology() TopologySnapshot {
 			ri.MultiHopCap = ps.multiHopCap
 		}
 
-		// Current active path & RTT
+		// Current active path, RTT, loss & bandwidth
+		ri.CurrentRxBwFastBps = p.WGRxBwFastBps
+		ri.CurrentTxBwFastBps = p.WGTxBwFastBps
+		ri.CurrentRxBwSlowBps = p.WGRxBwSlowBps
+		ri.CurrentTxBwSlowBps = p.WGTxBwSlowBps
+		wgTotFast := p.WGRxBwFastBps + p.WGTxBwFastBps
+		wgTotSlow := p.WGRxBwSlowBps + p.WGTxBwSlowBps
+
 		isOnline := p.DirectReachable || len(p.RelayPath) > 0 || p.PQState == "pq-1rtt"
 		if strings.HasPrefix(p.LinkMode, "relay") && len(p.RelayPath) > 0 {
 			cIPs := make([]string, 0, len(p.RelayPath)+2)
@@ -558,13 +657,29 @@ func (e *Engine) Topology() TopologySnapshot {
 			ri.CurrentPathHost = cHosts
 			ri.CurrentRTTMs = p.RelayRTTMs
 			ri.CurrentLossPct = p.RelayLossPct
+			ri.CurrentLossFastPct = p.RelayLossFastPct
+			ri.CurrentLossSlowPct = p.RelayLossSlowPct
 			ri.CurrentEffRTTMs = p.RelayEffRTTMs
+			ri.CurrentBwFastBps = wgTotFast
+			ri.CurrentBwSlowBps = wgTotSlow
 		} else if isOnline && p.DirectReachable {
 			ri.CurrentPath = []string{status.LocalIP, p.IP}
 			ri.CurrentPathHost = []string{status.Hostname, p.Hostname}
 			ri.CurrentRTTMs = p.DirectRTTMs
 			ri.CurrentLossPct = p.DirectLossPct
+			ri.CurrentLossFastPct = p.DirectLossFastPct
+			ri.CurrentLossSlowPct = p.DirectLossSlowPct
 			ri.CurrentEffRTTMs = p.DirectEffRTTMs
+			if p.LinkBwFastBps > wgTotFast {
+				ri.CurrentBwFastBps = p.LinkBwFastBps
+			} else {
+				ri.CurrentBwFastBps = wgTotFast
+			}
+			if p.LinkBwSlowBps > wgTotSlow {
+				ri.CurrentBwSlowBps = p.LinkBwSlowBps
+			} else {
+				ri.CurrentBwSlowBps = wgTotSlow
+			}
 		} else {
 			ri.CurrentMode = "offline"
 			ri.CurrentPath = nil
@@ -595,7 +710,7 @@ func (e *Engine) Topology() TopologySnapshot {
 		}
 
 		hasDirect := p.DirectReachable && p.DirectRTTMs > 0
-		directLoss := e.peerDirectLossRateLocked(ps)
+		directLoss, directFastLoss, directSlowLoss := e.peerDirectLossAllLocked(ps)
 		directEff := int64(0)
 		if hasDirect {
 			directEff = effectiveEdgeCostMs(p.DirectRTTMs, directLoss)
@@ -609,13 +724,18 @@ func (e *Engine) Topology() TopologySnapshot {
 			ri.ShortestType = stType
 			ri.ShortestRTTMs = p.DirectRTTMs
 			ri.ShortestLossPct = lossFloatToPct1(directLoss)
+			ri.ShortestLossFastPct = lossFloatToPct1(directFastLoss)
+			ri.ShortestLossSlowPct = lossFloatToPct1(directSlowLoss)
 			ri.ShortestEffRTTMs = directEff
 			ri.ShortestPath = []string{status.LocalIP, p.IP}
 			ri.ShortestHosts = []string{status.Hostname, p.Hostname}
 		} else if hasRelay {
+			sFast, sSlow := e.estimateRelayPathWindowLossLocked(pk, shortRelay, now)
 			ri.ShortestType = "relay"
 			ri.ShortestRTTMs = shortRelayRTT
 			ri.ShortestLossPct = lossFloatToPct1(shortRelayLoss)
+			ri.ShortestLossFastPct = lossFloatToPct1(sFast)
+			ri.ShortestLossSlowPct = lossFloatToPct1(sSlow)
 			ri.ShortestEffRTTMs = shortRelayEff
 			sIPs := make([]string, 0, len(shortRelay)+2)
 			sHosts := make([]string, 0, len(shortRelay)+2)
@@ -634,6 +754,8 @@ func (e *Engine) Topology() TopologySnapshot {
 			ri.ShortestType = p.LinkMode
 			ri.ShortestRTTMs = p.DirectRTTMs
 			ri.ShortestLossPct = lossFloatToPct1(directLoss)
+			ri.ShortestLossFastPct = lossFloatToPct1(directFastLoss)
+			ri.ShortestLossSlowPct = lossFloatToPct1(directSlowLoss)
 			ri.ShortestEffRTTMs = directEff
 			ri.ShortestPath = []string{status.LocalIP, p.IP}
 			ri.ShortestHosts = []string{status.Hostname, p.Hostname}

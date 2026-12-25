@@ -271,6 +271,15 @@ type peerState struct {
 	// Direct health & RTT tracking
 	directRTTMs           int64
 	directLoss            lossTracker
+	wgRxBw                bwTracker
+	wgTxBw                bwTracker
+	linkBw                bwTracker
+	lastWGRxBytes         uint64
+	lastWGTxBytes         uint64
+	hasWGBwBaseline       bool
+	lastBwSampleAt        time.Time
+	relayLinkBytes        uint64
+	lastRelayLinkBytes    uint64
 	lastDirectPong        time.Time
 	directFailStreak      int
 	directOKStreak        int
@@ -328,9 +337,13 @@ type peerState struct {
 }
 
 type relayCandidate struct {
-	rttMs    int64
-	lossBP   uint16
-	lastSeen time.Time
+	rttMs      int64
+	lossBP     uint16
+	lossFastBP uint16
+	lossSlowBP uint16
+	bwFastBps  uint64
+	bwSlowBps  uint64
+	lastSeen   time.Time
 }
 
 // Engine runs the complete wg-mesh daemon (Noise control plane, DHT, BT Tracker, Gossip, FCFS Registry, Auto-Relay & Link Switching).
@@ -1909,6 +1922,8 @@ func (e *Engine) handleRawRelayFwdOrigin(src *net.UDPAddr, tlsChanID string, pkt
 				}
 				outID = c.outID
 				valid = true
+				fromPS.relayLinkBytes += uint64(len(pkt))
+				destPS.relayLinkBytes += uint64(len(pkt))
 			}
 		}
 	}
@@ -2023,6 +2038,7 @@ func (e *Engine) handleRawRelayDlvOrigin(src *net.UDPAddr, tlsChanID string, pkt
 				if rc, okRC := e.rxRelayCircuits[rxRelayCircuitKey{relayPub: relayPub, dlvID: dlvID}]; okRC && rc != nil && now.Before(rc.expiresAt) {
 					origSrcPub = rc.origSrcPub
 					valid = true
+					rps.relayLinkBytes += uint64(len(pkt))
 				}
 			}
 		}
@@ -2932,6 +2948,9 @@ func (e *Engine) handleTransportFrameOn(fromPub crypto.Key, fromPQID crypto.Key,
 		if ps.activeRelay.IsZero() {
 			ps.activeRelay = fromPub
 		}
+		if rps, okR := e.peers[fromPub]; okR && rps != nil {
+			rps.relayLinkBytes += uint64(len(wgPkt))
+		}
 		e.mu.Unlock()
 		_ = e.relays.InjectFromRelay(origSrcPub, wgPkt)
 
@@ -3520,11 +3539,22 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			}
 			if gp.DirectReachable && viaRelay.IsZero() {
 				if gp.DirectRTTMs > 0 {
-					lossBP := gp.DirectLossBP
-					if lossBP > 10000 {
-						lossBP = 10000
+					lossBP := clampLossBP(gp.DirectLossBP)
+					lossFastBP := clampLossBP(gp.DirectLossFastBP)
+					lossSlowBP := clampLossBP(gp.DirectLossSlowBP)
+					if lossBP > 0 && lossFastBP == 0 && lossSlowBP == 0 {
+						lossFastBP = lossBP
+						lossSlowBP = lossBP
 					}
-					ps.relayCandidates[fromPub] = relayCandidate{rttMs: gp.DirectRTTMs, lossBP: lossBP, lastSeen: time.Now()}
+					ps.relayCandidates[fromPub] = relayCandidate{
+						rttMs:      gp.DirectRTTMs,
+						lossBP:     lossBP,
+						lossFastBP: lossFastBP,
+						lossSlowBP: lossSlowBP,
+						bwFastBps:  gp.DirectBwFastBps,
+						bwSlowBps:  gp.DirectBwSlowBps,
+						lastSeen:   time.Now(),
+					}
 				}
 			} else if !gp.DirectReachable {
 				// Peer explicitly reports it does NOT have a healthy direct path to `pk`:
@@ -4167,11 +4197,18 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 		directOK := ps.directSession != nil && time.Since(ps.lastDirectPong) < 25*time.Second &&
 			ps.directFailStreak < 4 && ps.directLargeFailStreak < largeProbeFailThreshold && ps.directRTTMs > 0
 		rtt := ps.directRTTMs
-		var lossBP uint16
+		var lossBP, lossFastBP, lossSlowBP uint16
+		var bwFastBps, bwSlowBps uint64
 		if !directOK {
 			rtt = 0
 		} else {
-			lossBP = e.peerDirectLossBPLocked(ps)
+			blendedL, fastL, slowL := e.peerDirectLossAllLocked(ps)
+			lossBP = lossFloatToBP(blendedL)
+			lossFastBP = lossFloatToBP(fastL)
+			lossSlowBP = lossFloatToBP(slowL)
+			nowG := time.Now()
+			bwFastBps = ps.linkBw.fastRateAt(nowG)
+			bwSlowBps = ps.linkBw.slowRateAt(nowG)
 		}
 		var peerLANs []string
 		if len(ps.lanEndpoints) > 0 {
@@ -4219,6 +4256,10 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 			DirectReachable:    directOK,
 			DirectRTTMs:        rtt,
 			DirectLossBP:       lossBP,
+			DirectLossFastBP:   lossFastBP,
+			DirectLossSlowBP:   lossSlowBP,
+			DirectBwFastBps:    bwFastBps,
+			DirectBwSlowBps:    bwSlowBps,
 		})
 	}
 	return &ControlMsg{
@@ -4517,6 +4558,11 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 				rawPktPool.Put(bp)
 			}
 			if sent {
+				e.mu.Lock()
+				if rps, okR := e.peers[relayPub]; okR && rps != nil {
+					rps.relayLinkBytes += uint64(needLen)
+				}
+				e.mu.Unlock()
 				return
 			}
 		}
@@ -4563,6 +4609,93 @@ func (e *Engine) maintenanceLoop(ctx context.Context) {
 	}
 }
 
+func (e *Engine) samplePeerBandwidthLocked(ps *peerState, pk crypto.Key, wgStats map[string]wg.PeerRuntimeStats, now time.Time) {
+	if ps == nil {
+		return
+	}
+	var curRx, curTx uint64
+	hasWG := false
+	if wgStats != nil {
+		if ws, ok := wgStats[pk.Base64()]; ok {
+			curRx = ws.RxBytes
+			curTx = ws.TxBytes
+			hasWG = true
+		}
+	}
+	curRelay := ps.relayLinkBytes
+
+	if !ps.hasWGBwBaseline {
+		if hasWG {
+			ps.lastWGRxBytes = curRx
+			ps.lastWGTxBytes = curTx
+		}
+		ps.lastRelayLinkBytes = curRelay
+		ps.lastBwSampleAt = now
+		ps.hasWGBwBaseline = true
+	} else {
+		dt := now.Sub(ps.lastBwSampleAt).Seconds()
+		if dt > 0 {
+			var wgDeltaRx, wgDeltaTx uint64
+			if hasWG {
+				if curRx >= ps.lastWGRxBytes {
+					wgDeltaRx = curRx - ps.lastWGRxBytes
+				}
+				if curTx >= ps.lastWGTxBytes {
+					wgDeltaTx = curTx - ps.lastWGTxBytes
+				}
+				ps.lastWGRxBytes = curRx
+				ps.lastWGTxBytes = curTx
+			}
+			var relayDelta uint64
+			if curRelay >= ps.lastRelayLinkBytes {
+				relayDelta = curRelay - ps.lastRelayLinkBytes
+			}
+			ps.lastRelayLinkBytes = curRelay
+			ps.lastBwSampleAt = now
+
+			ps.wgRxBw.observeDelta(wgDeltaRx, dt, now)
+			ps.wgTxBw.observeDelta(wgDeltaTx, dt, now)
+
+			// Direct link bandwidth includes relayed bytes carried over this direct neighbor edge,
+			// plus this peer's own WG traffic when routed directly (avoiding double-counting).
+			linkBytes := relayDelta
+			if ps.linkMode != "relay" {
+				linkBytes += wgDeltaRx + wgDeltaTx
+			}
+			ps.linkBw.observeDelta(linkBytes, dt, now)
+
+			// Sample per-directPath EWMA bandwidth for multipath visibility.
+			primaryKey := directPathKeyForSession(ps.directSession)
+			for _, dp := range ps.directPaths {
+				if dp == nil {
+					continue
+				}
+				dpTotal := dp.txBytes + dp.rxBytes
+				if dp.lastBwAt.IsZero() {
+					dp.lastBwBytes = dpTotal
+					dp.lastBwAt = now
+					continue
+				}
+				dpDt := now.Sub(dp.lastBwAt).Seconds()
+				if dpDt <= 0 {
+					continue
+				}
+				var dpDelta uint64
+				if dpTotal >= dp.lastBwBytes {
+					dpDelta = dpTotal - dp.lastBwBytes
+				}
+				dp.lastBwBytes = dpTotal
+				dp.lastBwAt = now
+				// Native kernel WG direct UDP bypasses dp.txBytes/dp.rxBytes; attribute WG delta to primary direct path.
+				if dpDelta == 0 && dp.key == primaryKey && ps.linkMode == "direct" && dp.transport == "udp" {
+					dpDelta = wgDeltaRx + wgDeltaTx
+				}
+				dp.bw.observeDelta(dpDelta, dpDt, now)
+			}
+		}
+	}
+}
+
 func (e *Engine) probeAndEvaluateLinks() {
 	now := time.Now()
 	wgStats, _ := e.wgMgr.ShowStats()
@@ -4576,6 +4709,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 	peerPubs := make([]crypto.Key, 0, len(e.peers))
 	for pk, ps := range e.peers {
 		peerPubs = append(peerPubs, pk)
+		e.samplePeerBandwidthLocked(ps, pk, wgStats, now)
 		if localPublicNow && wgStats != nil {
 			if ws, ok := wgStats[pk.Base64()]; ok && e.isPublicWANEndpoint(ws.Endpoint) &&
 				!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 3*time.Minute {
@@ -6405,11 +6539,20 @@ func (e *Engine) Status() StatusSnapshot {
 			}
 			st.DirectReachable = ps.directSession != nil && time.Since(ps.lastDirectPong) < 25*time.Second
 			st.DirectRTTMs = ps.directRTTMs
-			directLoss := e.peerDirectLossRateLocked(ps)
+			directLoss, directFastLoss, directSlowLoss := e.peerDirectLossAllLocked(ps)
 			st.DirectLossPct = lossFloatToPct1(directLoss)
+			st.DirectLossFastPct = lossFloatToPct1(directFastLoss)
+			st.DirectLossSlowPct = lossFloatToPct1(directSlowLoss)
 			if ps.directRTTMs > 0 {
 				st.DirectEffRTTMs = effectiveEdgeCostMs(ps.directRTTMs, directLoss)
 			}
+			nowStPeer := time.Now()
+			st.WGRxBwFastBps = ps.wgRxBw.fastRateAt(nowStPeer)
+			st.WGTxBwFastBps = ps.wgTxBw.fastRateAt(nowStPeer)
+			st.WGRxBwSlowBps = ps.wgRxBw.slowRateAt(nowStPeer)
+			st.WGTxBwSlowBps = ps.wgTxBw.slowRateAt(nowStPeer)
+			st.LinkBwFastBps = ps.linkBw.fastRateAt(nowStPeer)
+			st.LinkBwSlowBps = ps.linkBw.slowRateAt(nowStPeer)
 			st.LinkSwitchCount = ps.linkSwitchCount
 			if !ps.lastSeen.IsZero() {
 				st.LastSeenAgo = time.Since(ps.lastSeen).Round(time.Second).String()
@@ -6430,10 +6573,13 @@ func (e *Engine) Status() StatusSnapshot {
 					st.RelayPath[i] = rk.Base64()
 				}
 				st.ActiveEndpoint = ps.activeEndpoint
-				rRaw, rEff, rLoss := e.estimateRelayPathMetricsLocked(pk, path, time.Now())
+				rRaw, rEff, rLoss := e.estimateRelayPathMetricsLocked(pk, path, nowStPeer)
+				rFastLoss, rSlowLoss := e.estimateRelayPathWindowLossLocked(pk, path, nowStPeer)
 				st.RelayRTTMs = rRaw
 				st.RelayEffRTTMs = rEff
 				st.RelayLossPct = lossFloatToPct1(rLoss)
+				st.RelayLossFastPct = lossFloatToPct1(rFastLoss)
+				st.RelayLossSlowPct = lossFloatToPct1(rSlowLoss)
 			} else if ps.linkMode == "direct-tls" {
 				st.LinkMode = "direct-tls"
 				st.ActiveEndpoint = ps.activeEndpoint
@@ -6486,6 +6632,8 @@ func (e *Engine) Status() StatusSnapshot {
 						FastLossPct:     lossFloatToPct1(dp.loss.fastRate()),
 						SlowLossPct:     lossFloatToPct1(dp.loss.slowRate()),
 						EffRTTMs:        dpEff,
+						BwFastBps:       dp.bw.fastRateAt(nowSt),
+						BwSlowBps:       dp.bw.slowRateAt(nowSt),
 						TxBytes:         dp.txBytes,
 						RxBytes:         dp.rxBytes,
 						ConsecDataBytes: dp.consecDataBytes,
@@ -6552,10 +6700,12 @@ func (e *Engine) Status() StatusSnapshot {
 		RelayForwardedPkts: e.relayForwarded.Load(),
 		UDPRebinds:         e.udpRebinds.Load(),
 		WGPortRotations:    e.wgPortRotations.Load(),
-		WSL2Mirrored:       e.wsl2Mirrored,
-		ProxyLoopbackIP:    e.relays.LoopbackIP(),
-		Peers:              peerList,
-		Conflicts:          len(e.reg.Conflicts()),
+		WSL2Mirrored:         e.wsl2Mirrored,
+		ProxyLoopbackIP:      e.relays.LoopbackIP(),
+		MetricsFastWindowSec: int(bwFastTauSec),
+		MetricsSlowWindowSec: int(bwSlowTauSec),
+		Peers:                peerList,
+		Conflicts:            len(e.reg.Conflicts()),
 	}
 	if m := e.tlsMgr.Load(); m != nil {
 		ts := m.Stats()
