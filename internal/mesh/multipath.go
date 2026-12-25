@@ -454,7 +454,8 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 
 	// First check if any path newly graduated to proven (log once for observability).
 	var provenBest *directPath
-	var healthyBest *directPath
+	var verifiedHealthyBest *directPath
+	var aliveFallbackBest *directPath
 	for _, dp := range ps.directPaths {
 		if dp == nil {
 			continue
@@ -478,20 +479,29 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			}
 		}
 		if e.isDirectPathHealthyLocked(dp, now) {
-			if healthyBest == nil || e.isPathBetterLocked(dp, healthyBest, now) {
-				healthyBest = dp
+			// A path is verified only after it has received at least one real MsgPong (rttMs > 0).
+			if dp.rttMs > 0 {
+				if verifiedHealthyBest == nil || e.isPathBetterLocked(dp, verifiedHealthyBest, now) {
+					verifiedHealthyBest = dp
+				}
+			} else if aliveFallbackBest == nil || e.isPathBetterLocked(dp, aliveFallbackBest, now) {
+				aliveFallbackBest = dp
 			}
 		}
 	}
 
 	// Select replacement primary if current primary is missing, dead, or unstable.
+	// NEVER promote an un-ponged (rttMs == 0) standby path over a still-alive primary!
+	primaryAlive := primary != nil && e.isDirectPathAliveLocked(primary, now)
 	primaryHealthy := primary != nil && e.isDirectPathHealthyLocked(primary, now)
 	var candidate *directPath
 	if !primaryHealthy {
 		if provenBest != nil {
 			candidate = provenBest
-		} else if healthyBest != nil {
-			candidate = healthyBest
+		} else if verifiedHealthyBest != nil {
+			candidate = verifiedHealthyBest
+		} else if !primaryAlive && aliveFallbackBest != nil {
+			candidate = aliveFallbackBest
 		}
 	} else {
 		// Even when primary is healthy, promote a proven LAN path over WAN/TLS, a proven TLS path when
@@ -525,7 +535,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		primaryKey = candidate.key
 		ws, hasWG := e.wgStatsCache[ps.pubKey.Base64()]
 		if candidate.transport == "tls" {
-			if ps.ip != "" && ps.linkMode != "direct-tls" {
+			if ps.ip != "" && ps.linkMode != "direct-tls" && ps.linkMode != "relay" {
 				ps.linkMode = "direct-tls"
 				ps.activeRelay = crypto.Key{}
 				ps.activeRelayPath = nil
@@ -533,6 +543,8 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				promotedToTLS = true
+			} else if ps.ip != "" && ps.linkMode == "direct-tls" {
+				e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
 			}
 		} else if ps.ip != "" && ps.linkMode == "direct-tls" {
 			ps.linkMode = "direct-nat"
@@ -550,7 +562,8 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 	}
 
 	// Eviction pass:
-	// - Evict old UNSTABLE paths ONLY when a proven healthy replacement exists (provenBest != nil && provenBest != dp)!
+	// - Evict old UNSTABLE paths ONLY when a proven healthy replacement exists (provenBest != nil && provenBest != dp)
+	//   AND the unstable path has had >=30s warmup grace (so brand-new standby paths aren't churned every 20s).
 	// - Also evict completely dead/expired paths (e.g. closed TLS TCP sockets or expired sessions or > unstablePathMaxRetain)
 	//   so dead sockets cannot leak memory indefinitely.
 	var toEvict []*directPath
@@ -559,7 +572,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			continue
 		}
 		alive := e.isDirectPathAliveLocked(dp, now)
-		if !alive && now.Sub(dp.createdAt) >= 10*time.Second {
+		if !alive && now.Sub(dp.createdAt) >= 15*time.Second {
 			// Socket/session is already dead.
 			if provenBest != nil || (dp.degradedAt.IsZero() || now.Sub(dp.degradedAt) >= 20*time.Second) {
 				toEvict = append(toEvict, dp)
@@ -741,6 +754,15 @@ func (e *Engine) dialRedundantTLSEndpoint(serverAddr, sni, source string) {
 	if err != nil {
 		return
 	}
+	// Guard against leaking orphan redundant TLS channels if the PQ handshake never binds to a peer.
+	time.AfterFunc(25*time.Second, func() {
+		e.mu.Lock()
+		_, bound := e.tlsChanToPub[chID]
+		e.mu.Unlock()
+		if !bound {
+			e.closeTLSChannel(chID)
+		}
+	})
 	if !matchedPub.IsZero() {
 		if cached, okCached := e.pqStore.GetByWGPub(matchedPub); okCached {
 			e.initiatePQHandshakeOn(cached, nil, chID, crypto.Key{})

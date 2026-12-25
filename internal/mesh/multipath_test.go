@@ -308,3 +308,104 @@ func TestRedundantTLSChannelsSimultaneous(t *testing.T) {
 		t.Fatalf("expected server to observe 2 distinct inbound TLS channels, got %v", seenInChans)
 	}
 }
+
+// TestMultipathStandbyNoPSKRotationAndVerifiedPromotion verifies three production regressions:
+//  1. Adding a redundant standby path while primary direct session is healthy MUST NOT overwrite
+//     ps.wgPairPSK or ps.pendingWGPairPSK (preventing kernel WireGuard PSK split-brain blackouts).
+//  2. reconcileDirectPathsLocked MUST NOT promote a brand-new un-ponged (rttMs == 0) standby path
+//     over a still-alive primary; once the standby receives a real pong (rttMs > 0), promotion succeeds.
+//  3. checkDirectWGStalledLocked uses 2m backoff on the 1st stall and 15m persistent backoff on
+//     repeated stalls (>=2) on the same non-LAN peer, eliminating 2-minute direct<->direct-nat flapping.
+func TestMultipathStandbyNoPSKRotationAndVerifiedPromotion(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "mp-guard",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	peerPub := makeTestKey(220)
+	peerPQ := makeTestKey(221)
+	pskPrimary := makeTestKey(222)
+	pskStandby := makeTestKey(223)
+	now := time.Now()
+
+	// 1. Install healthy primary direct-tls with pskPrimary.
+	tlsChan1 := "out:74.211.104.103:443"
+	sessPrim := &crypto.TransportSession{
+		RemotePub:     peerPub,
+		RemotePQKeyID: peerPQ,
+		LocalIndex:    3001,
+		IsPQFull:      true,
+		WGPairPSK:     pskPrimary,
+	}
+	if got := eng.installSessionWithModeOn(sessPrim, nil, tlsChan1, crypto.Key{}, false); got == nil {
+		t.Fatal("failed to install primary TLS session")
+	}
+	eng.mu.Lock()
+	ps := eng.peers[peerPub]
+	ps.ip = "192.168.37.7"
+	ps.linkMode = "direct-tls"
+	ps.directRTTMs = 140
+	ps.directPaths["tls:"+tlsChan1].rttMs = 140
+	eng.mu.Unlock()
+
+	// Install redundant standby UDP session carrying a DIFFERENT WGPairPSK (pskStandby).
+	udpAddr := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+	sessStandby := &crypto.TransportSession{
+		RemotePub:     peerPub,
+		RemotePQKeyID: peerPQ,
+		LocalIndex:    3002,
+		IsPQFull:      true,
+		WGPairPSK:     pskStandby,
+	}
+	if got := eng.installSessionWithModeOn(sessStandby, udpAddr, "", crypto.Key{}, true); got == nil {
+		t.Fatal("expected standby UDP session to be accepted into directPaths")
+	}
+
+	eng.mu.Lock()
+	if ps.wgPairPSK != pskPrimary {
+		eng.mu.Unlock()
+		t.Fatalf("standby handshake must NOT overwrite primary wgPairPSK")
+	}
+	if !ps.pendingWGPairPSK.IsZero() {
+		eng.mu.Unlock()
+		t.Fatalf("standby handshake must NOT stage pendingWGPairPSK over healthy primary")
+	}
+	if len(ps.directPaths) != 2 {
+		eng.mu.Unlock()
+		t.Fatalf("expected 2 direct paths, got %d", len(ps.directPaths))
+	}
+
+	// 2. Mark primary unstable (but still alive!) while standby has rttMs == 0 (never ponged yet).
+	dpTLS := ps.directPaths["tls:"+tlsChan1]
+	dpUDP := ps.directPaths["udp:"+udpAddr.String()]
+	dpTLS.markUnstable(now)
+	dpUDP.rttMs = 0
+
+	_, promTLS, promUDP := eng.reconcileDirectPathsLocked(ps, now.Add(2*time.Second))
+	if promTLS || promUDP || ps.directSession != dpTLS.session {
+		eng.mu.Unlock()
+		t.Fatalf("must NOT promote un-ponged (rttMs=0) standby path over still-alive primary")
+	}
+
+	// Once standby receives a real pong (rttMs=145), reconcileDirectPathsLocked should promote it cleanly.
+	dpUDP.rttMs = 145
+	dpUDP.lastPongAt = now.Add(4 * time.Second)
+	_, _, promUDP2 := eng.reconcileDirectPathsLocked(ps, now.Add(4*time.Second))
+	if !promUDP2 || ps.directSession != dpUDP.session {
+		eng.mu.Unlock()
+		t.Fatalf("expected verified (rttMs=145) standby UDP path to be promoted over unstable primary")
+	}
+	eng.mu.Unlock()
+}

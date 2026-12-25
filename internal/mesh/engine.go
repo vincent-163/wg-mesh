@@ -311,6 +311,7 @@ type peerState struct {
 	dataPlaneInitHS         time.Time
 	directWGFailedAt        time.Time
 	directWGFailedUntil     time.Time
+	directWGStallCount      int
 	directTLSFailedUntil    time.Time
 	directUDPFailedUntil    time.Time
 	tlsEndpointSeen       map[string]time.Time
@@ -2635,7 +2636,16 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			curPrimaryKey := directPathKeyForSession(ps.directSession)
 			newPathKey := directPathKey(src, tlsChanID)
 			if curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
-				applyPQPSK()
+				// NEVER rotate WGPairPSK on a standby path handshake when the healthy primary already has a
+				// working WGPairPSK; otherwise any dropped/evicted standby commit causes a kernel WG blackout!
+				if ps.wgPairPSK.IsZero() {
+					applyPQPSK()
+				} else if sess.IsPQFull {
+					if ps.pqKeyID.IsZero() {
+						ps.pqKeyID = sess.RemotePQKeyID
+					}
+					ps.pqHandshakeCount++
+				}
 				_, evicted := e.upsertDirectPathLocked(ps, as, now)
 				closeTLSChans = append(closeTLSChans, evicted...)
 				addedRedundantStandby = true
@@ -3286,7 +3296,13 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			enteredRelay = true
 		} else if viaRelay.IsZero() && tlsChanID != "" && ps.directSession != nil && ps.directSession.tlsChannelID == tlsChanID &&
 			ps.linkMode != "direct-tls" {
-			needDirectTLS = true
+			// If we deliberately moved to relay (e.g. relay_better due to direct TLS loss), do NOT let
+			// a periodic MsgRegister immediately override relay back to direct-tls within cooldown!
+			if ps.linkMode != "relay" ||
+				(!e.isRelayedSessionHealthyLocked(ps, time.Now()) && ps.activeRelay.IsZero()) ||
+				((ps.lastLinkSwitch.IsZero() || time.Since(ps.lastLinkSwitch) >= 60*time.Second) && e.peerDirectLossRateLocked(ps) < lossDegradedThreshold) {
+				needDirectTLS = true
+			}
 		} else if viaRelay.IsZero() && tlsChanID == "" && ps.directSession != nil && ps.directSession.tlsChannelID == "" && (e.localNativeWGBlocked || ps.nativeWGUnavailable) &&
 			(ps.linkMode == "" || ps.linkMode == "direct") {
 			needDirectNAT = true
@@ -3820,10 +3836,10 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 
 	case MsgPing:
 		pongMsg := buildPongForPing(msg)
-		// For direct pings (especially large-packet random-payload probes), reply strictly over the exact
-		// same transport path ONLY when it matches our active directSession's transport (UDP vs TLS).
-		// Refusing to echo pings arriving on a mismatched transport prevents asymmetric UDP<->TLS split-brain
-		// where both peers keep each other's stale alternate transport artificially alive!
+		// For direct pings (small & large random probes), reply strictly over the EXACT incoming directPath
+		// using THAT path's own TransportSession. This supports concurrent UDP + TLS and multi-TLS redundant
+		// standby paths so standby paths can measure RTT/loss and graduate to proven, while still dropping
+		// pings on unregistered/evicted/stale cross-transport sessions (preventing split-brain keepalive!).
 		if viaRelay.IsZero() && (src != nil || tlsChanID != "") {
 			if pongFrame, err := encodeControlFrame(pongMsg); err == nil {
 				var pkt []byte
@@ -3831,21 +3847,32 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				var replyTLSChan string
 				transportMismatch := false
 				e.mu.Lock()
-				if ps, ok := e.peers[fromPub]; ok && ps.directSession != nil && ps.directSession.sess != nil {
-					if tlsChanID != "" {
-						if ps.directSession.tlsChannelID == tlsChanID {
-							pkt = ps.directSession.sess.Encrypt(pongFrame)
+				if ps, ok := e.peers[fromPub]; ok {
+					var matchedSess *crypto.TransportSession
+					pathKey := directPathKey(src, tlsChanID)
+					if ps.directPaths != nil && pathKey != "" {
+						if dp := ps.directPaths[pathKey]; dp != nil && dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() {
+							matchedSess = dp.session.sess
+						}
+					}
+					if matchedSess == nil && ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+						if tlsChanID != "" {
+							if ps.directSession.tlsChannelID == tlsChanID {
+								matchedSess = ps.directSession.sess
+							}
+						} else if ps.directSession.tlsChannelID == "" {
+							matchedSess = ps.directSession.sess
+						}
+					}
+					if matchedSess != nil {
+						pkt = matchedSess.Encrypt(pongFrame)
+						if tlsChanID != "" {
 							replyTLSChan = tlsChanID
 						} else {
-							transportMismatch = true
-						}
-					} else {
-						if ps.directSession.tlsChannelID == "" {
-							pkt = ps.directSession.sess.Encrypt(pongFrame)
 							replyAddr = src
-						} else {
-							transportMismatch = true
 						}
+					} else if ps.directSession != nil {
+						transportMismatch = true
 					}
 				}
 				e.mu.Unlock()
@@ -5102,27 +5129,23 @@ func (e *Engine) probeAndEvaluateLinks() {
 
 		// 3d. Proactive multi-path redundancy maintenance for WAN peers:
 		// Maintain parallel UDP + TLS pairs (up to 2 UDP + 2 TLS per peer) whenever peer supports TLS
-		// or any active path is unstable, so a fresh replacement path warms up BEFORE old unstable paths retire.
+		// or the active primary path is unstable, so a fresh replacement path warms up BEFORE old unstable paths retire.
+		// Rate-limit steady-state standby dials to 60s when primary is healthy; keep fast 20s retry when primary degrades.
+		primaryKey3d := directPathKeyForSession(ps.directSession)
+		primaryDP3d := ps.directPaths[primaryKey3d]
+		primaryUnstable3d := primaryDP3d != nil && primaryDP3d.unstable
+		redundantDialIntv := defaultRedundantDialInterval
+		if directCtrlHealthy && !primaryUnstable3d {
+			redundantDialIntv = 60 * time.Second
+		}
 		if !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow &&
-			(ps.lastRedundantDial.IsZero() || now.Sub(ps.lastRedundantDial) >= defaultRedundantDialInterval) {
+			(ps.lastRedundantDial.IsZero() || now.Sub(ps.lastRedundantDial) >= redundantDialIntv) {
 			udpCnt, tlsCnt := e.countDirectPathsByTransportLocked(ps)
-			hasUnstableTLS := false
-			hasUnstableUDP := false
-			for _, dp := range ps.directPaths {
-				if dp == nil {
-					continue
-				}
-				if dp.unstable {
-					if dp.transport == "tls" {
-						hasUnstableTLS = true
-					} else {
-						hasUnstableUDP = true
-					}
-				}
-			}
-			needStandbyTLS := len(ps.tlsEndpoints) > 0 && tlsCnt < e.maxDirectTLSPaths && (tlsCnt == 0 || hasUnstableTLS || !directCtrlHealthy)
-			needRedundantTLS := len(ps.tlsEndpoints) > 0 && tlsCnt >= 1 && tlsCnt < e.maxDirectTLSPaths && (hasUnstableTLS || (directIsTLSNow && !directCtrlHealthy))
-			needStandbyUDP := (ps.wanEndpoint != "" || ps.controlEndpoint != "") && udpCnt < e.maxDirectUDPPaths && (udpCnt == 0 || hasUnstableUDP || !directCtrlHealthy)
+			primaryTLSUnstable := primaryDP3d != nil && primaryDP3d.transport == "tls" && primaryDP3d.unstable
+			primaryUDPUnstable := primaryDP3d != nil && primaryDP3d.transport == "udp" && primaryDP3d.unstable
+			needStandbyTLS := len(ps.tlsEndpoints) > 0 && tlsCnt == 0
+			needRedundantTLS := len(ps.tlsEndpoints) > 0 && tlsCnt >= 1 && tlsCnt < e.maxDirectTLSPaths && (primaryTLSUnstable || (directIsTLSNow && !directCtrlHealthy))
+			needStandbyUDP := (ps.wanEndpoint != "" || ps.controlEndpoint != "") && udpCnt < e.maxDirectUDPPaths && (udpCnt == 0 || primaryUDPUnstable || !directCtrlHealthy)
 			if needStandbyTLS || needRedundantTLS || needStandbyUDP {
 				ps.lastRedundantDial = now
 				tlsEPs := append([]string(nil), ps.tlsEndpoints...)
@@ -5189,6 +5212,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			(ps.directWGFailedAt.IsZero() || ws.LatestHandshake.After(ps.directWGFailedAt)) {
 			ps.directWGFailedUntil = time.Time{}
 			ps.directWGFailedAt = time.Time{}
+			ps.directWGStallCount = 0
 		}
 
 		// When both sides are behind NAT without a verified Cone NAT :51820 mapping, native :51820 cannot be reached directly.
@@ -6923,7 +6947,11 @@ func (e *Engine) checkDirectWGStalledLocked(
 	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
 	wgAlive := nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
 	if !wgAlive && (directCtrlHealthy || hasRelay) {
+		ps.directWGStallCount++
 		backoff := directWGBackoffDuration
+		if ps.directWGStallCount >= 2 && !directIsLAN {
+			backoff = directWGPersistentBackoffDuration
+		}
 		idleDur := now.Sub(ps.directLastProgressAt).Round(time.Second)
 		ps.directWGFailedAt = now
 		ps.directWGFailedUntil = now.Add(backoff)
@@ -6931,8 +6959,8 @@ func (e *Engine) checkDirectWGStalledLocked(
 		ps.directLastProgressAt = time.Time{}
 		ps.directActiveTxSince = time.Time{}
 		ps.directLoopbackSince = time.Time{}
-		log.Printf("[link] peer=%s (%s) native direct WG UDP stalled (wg_ep=%s, last_hs=%v, idle=%v); backing off native WG for %v",
-			pk.Short(), ps.ip, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur, backoff)
+		log.Printf("[link] peer=%s (%s) native direct WG UDP stalled (wg_ep=%s, last_hs=%v, idle=%v, stalls=%d); backing off native WG for %v",
+			pk.Short(), ps.ip, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur, ps.directWGStallCount, backoff)
 		return true
 	}
 	return false

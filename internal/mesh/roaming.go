@@ -188,6 +188,7 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 	for _, ps := range e.peers {
 		// Clear stale old-network transport & path cooldowns so new uplink probes fresh immediately.
 		ps.directWGFailedUntil = time.Time{}
+		ps.directWGStallCount = 0
 		ps.directTLSFailedUntil = time.Time{}
 		ps.directUDPFailedUntil = time.Time{}
 		ps.relayPenalties = nil

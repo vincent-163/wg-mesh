@@ -22,11 +22,12 @@ const (
 	largeProbeFailThreshold    = 2
 
 	// Flat (non-exponential) short cooldowns so UDP and TLS paths can rotate promptly without flapping.
-	directWGBackoffDuration       = 120 * time.Second
-	directTLSBackoffDuration      = 60 * time.Second
-	directUDPBackoffDuration      = 60 * time.Second
-	flatRelayedRetryInterval      = 15 * time.Second
-	flatDirectRecoveryInterval    = 20 * time.Second
+	directWGBackoffDuration           = 120 * time.Second
+	directWGPersistentBackoffDuration = 15 * time.Minute
+	directTLSBackoffDuration          = 60 * time.Second
+	directUDPBackoffDuration          = 60 * time.Second
+	flatRelayedRetryInterval          = 15 * time.Second
+	flatDirectRecoveryInterval        = 20 * time.Second
 	loopbackDataPlaneGrace        = 45 * time.Second
 	// WireGuard idle tunnels send 32B PersistentKeepalive frames every 25s plus 148B handshake initiations
 	// at REKEY_AFTER_TIME (120s), totaling ~276-308B of pure protocol overhead over ~2 minutes (which DOES

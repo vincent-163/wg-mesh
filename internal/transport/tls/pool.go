@@ -1068,7 +1068,9 @@ func (m *Manager) runMaintenance(now time.Time) {
 		ch.mu.Lock()
 		activeConns := ch.activeConnCountLocked()
 		idle := now.Sub(ch.lastActive) > idleChannelTTL
-		if !ch.outbound && activeConns == 0 && idle {
+		deadIdle := activeConns == 0 && now.Sub(ch.lastActive) > 60*time.Second
+		isRedundantOut := ch.outbound && indexByte(ch.id, '#') >= 0
+		if (!ch.outbound && deadIdle) || (isRedundantOut && deadIdle) {
 			ch.closed = true
 			toPrune = append(toPrune, ch.id)
 			ch.mu.Unlock()
