@@ -270,12 +270,15 @@ type peerState struct {
 
 	// Direct health & RTT tracking
 	directRTTMs           int64
+	directLoss            lossTracker
 	lastDirectPong        time.Time
 	directFailStreak      int
 	directOKStreak        int
 	relayBetterStreak     int
+	betterRelayPathStreak int
 	pendingPings          map[uint64]time.Time
 	pendingLargeProbes    map[uint64]pendingPing
+	lossCountedPings      map[uint64]struct{}
 	directLargeOK         bool
 	lastLargePong         time.Time
 	directLargeFailStreak int
@@ -326,6 +329,7 @@ type peerState struct {
 
 type relayCandidate struct {
 	rttMs    int64
+	lossBP   uint16
 	lastSeen time.Time
 }
 
@@ -2655,11 +2659,17 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			if !sameTransportChan {
 				ps.directLargeOK = false
 				ps.directLargeFailStreak = 0
+				if newDP != nil {
+					ps.directLoss = newDP.loss
+				} else {
+					ps.directLoss.reset()
+				}
 			}
 			// Clear unanswered pings from any previous dead session so they cannot expire
 			// on the next probe tick and falsely blow up directFailStreak or RTT!
 			clear(ps.pendingPings)
 			clear(ps.pendingLargeProbes)
+			clear(ps.lossCountedPings)
 			wsCur, hasWGCur := e.wgStatsCache[sess.RemotePub.Base64()]
 			if newIsTLS {
 				e.tlsChanToPub[tlsChanID] = sess.RemotePub
@@ -2856,6 +2866,7 @@ func (e *Engine) getOrCreatePeerLocked(pub crypto.Key) *peerState {
 			createdAt:          time.Now(),
 			pendingPings:       make(map[uint64]time.Time),
 			pendingLargeProbes: make(map[uint64]pendingPing),
+			lossCountedPings:   make(map[uint64]struct{}),
 			tlsEndpointSeen:    make(map[string]time.Time),
 			relayCandidates:    make(map[crypto.Key]relayCandidate),
 			observedWGEPBy:  make(map[crypto.Key]observedWGEPEntry),
@@ -3509,7 +3520,11 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			}
 			if gp.DirectReachable && viaRelay.IsZero() {
 				if gp.DirectRTTMs > 0 {
-					ps.relayCandidates[fromPub] = relayCandidate{rttMs: gp.DirectRTTMs, lastSeen: time.Now()}
+					lossBP := gp.DirectLossBP
+					if lossBP > 10000 {
+						lossBP = 10000
+					}
+					ps.relayCandidates[fromPub] = relayCandidate{rttMs: gp.DirectRTTMs, lossBP: lossBP, lastSeen: time.Now()}
 				}
 			} else if !gp.DirectReachable {
 				// Peer explicitly reports it does NOT have a healthy direct path to `pk`:
@@ -3847,9 +3862,15 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			if matchedDP != nil && viaRelay.IsZero() {
 				if dpLargeFound {
 					delete(ps.pendingLargeProbes, msg.PingID)
+					_, wasLossCounted := matchedDP.lossCountedPings[msg.PingID]
+					delete(matchedDP.lossCountedPings, msg.PingID)
+					delete(ps.lossCountedPings, msg.PingID)
 					okVerify, _, reason := verifyLargeProbePong(dpLargePP, msg)
 					if !okVerify {
 						matchedDP.largeFailStreak++
+						if !wasLossCounted {
+							matchedDP.loss.observe(true, largeProbeLossWeight, nowPong)
+						}
 						if matchedDP.largeFailStreak >= largeProbeFailThreshold {
 							matchedDP.largeOK = false
 							matchedDP.markUnstable(nowPong)
@@ -3873,6 +3894,9 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					} else {
 						matchedDP.rttMs = (matchedDP.rttMs*7 + rtt*3) / 10
 					}
+					if !wasLossCounted {
+						matchedDP.loss.observe(false, largeProbeLossWeight, nowPong)
+					}
 					matchedDP.lastPongAt = nowPong
 					matchedDP.lastLargePongAt = nowPong
 					matchedDP.failStreak = 0
@@ -3890,6 +3914,9 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					}
 				} else if dpSmallFound {
 					delete(ps.pendingPings, msg.PingID)
+					_, wasLossCounted := matchedDP.lossCountedPings[msg.PingID]
+					delete(matchedDP.lossCountedPings, msg.PingID)
+					delete(ps.lossCountedPings, msg.PingID)
 					rtt := time.Since(dpSmallSent).Milliseconds()
 					if rtt < 1 {
 						rtt = 1
@@ -3899,6 +3926,9 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 						matchedDP.rttMs = rtt
 					} else {
 						matchedDP.rttMs = (matchedDP.rttMs*7 + rtt*3) / 10
+					}
+					if !wasLossCounted {
+						matchedDP.loss.observe(false, smallProbeLossWeight, nowPong)
 					}
 					matchedDP.lastPongAt = nowPong
 					matchedDP.failStreak = 0
@@ -3915,10 +3945,15 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				}
 			} else if pp, isLarge := ps.pendingLargeProbes[msg.PingID]; isLarge {
 				delete(ps.pendingLargeProbes, msg.PingID)
+				_, wasLossCounted := ps.lossCountedPings[msg.PingID]
+				delete(ps.lossCountedPings, msg.PingID)
 				if viaRelay.IsZero() {
 					okVerify, _, reason := verifyLargeProbePong(pp, msg)
 					if !okVerify {
 						ps.directLargeFailStreak++
+						if !wasLossCounted {
+							ps.directLoss.observe(true, largeProbeLossWeight, nowPong)
+						}
 						if ps.directLargeFailStreak >= largeProbeFailThreshold {
 							ps.directLargeOK = false
 							ps.directOKStreak = 0
@@ -3938,6 +3973,9 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					} else {
 						ps.directRTTMs = (ps.directRTTMs*7 + rtt*3) / 10
 					}
+					if !wasLossCounted {
+						ps.directLoss.observe(false, largeProbeLossWeight, nowPong)
+					}
 					ps.lastDirectPong = nowPong
 					ps.directFailStreak = 0
 					ps.directOKStreak++
@@ -3947,6 +3985,8 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				}
 			} else if sentAt, exists := ps.pendingPings[msg.PingID]; exists {
 				delete(ps.pendingPings, msg.PingID)
+				_, wasLossCounted := ps.lossCountedPings[msg.PingID]
+				delete(ps.lossCountedPings, msg.PingID)
 				if viaRelay.IsZero() {
 					rtt := time.Since(sentAt).Milliseconds()
 					if rtt < 1 {
@@ -3958,6 +3998,9 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					} else {
 						// Smooth EWMA (70% old, 30% new)
 						ps.directRTTMs = (ps.directRTTMs*7 + rtt*3) / 10
+					}
+					if !wasLossCounted {
+						ps.directLoss.observe(false, smallProbeLossWeight, nowPong)
 					}
 					ps.lastDirectPong = nowPong
 					ps.directFailStreak = 0
@@ -4121,11 +4164,14 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 	for pk, ps := range e.peers {
 		// Only advertise DirectReachable when we have an actual measured direct PING/PONG RTT
 		// (never fabricate 10ms RTT for unmeasured links, which causes peers to pick broken relays!).
-		directOK := ps.directSession != nil && time.Since(ps.lastDirectPong) < 20*time.Second &&
-			ps.directFailStreak == 0 && ps.directRTTMs > 0
+		directOK := ps.directSession != nil && time.Since(ps.lastDirectPong) < 25*time.Second &&
+			ps.directFailStreak < 4 && ps.directLargeFailStreak < largeProbeFailThreshold && ps.directRTTMs > 0
 		rtt := ps.directRTTMs
+		var lossBP uint16
 		if !directOK {
 			rtt = 0
+		} else {
+			lossBP = e.peerDirectLossBPLocked(ps)
 		}
 		var peerLANs []string
 		if len(ps.lanEndpoints) > 0 {
@@ -4172,6 +4218,7 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 			WGPort:             ps.wgPort,
 			DirectReachable:    directOK,
 			DirectRTTMs:        rtt,
+			DirectLossBP:       lossBP,
 		})
 	}
 	return &ControlMsg{
@@ -4545,13 +4592,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 	needSync := false
 
 	for _, pk := range peerPubs {
-		bestRelayPath, bestRelayRTT, _ := e.selectBestRelayPath(pk)
+		e.mu.Lock()
+		bestRelayPath, bestRelayScore, _, bestRelayLoss := e.selectBestRelayPathWithLossLocked(pk, now)
 		var bestRelay crypto.Key
 		if len(bestRelayPath) > 0 {
 			bestRelay = bestRelayPath[0]
 		}
-
-		e.mu.Lock()
 		ps, ok := e.peers[pk]
 		if !ok {
 			e.mu.Unlock()
@@ -4575,17 +4621,37 @@ func (e *Engine) probeAndEvaluateLinks() {
 			if dp.remoteAddr == nil && dp.tlsChannelID == "" {
 				continue
 			}
+			if dp.lossCountedPings == nil {
+				dp.lossCountedPings = make(map[uint64]struct{})
+			}
+			lossTimeout := probeLossTimeout(dp.rttMs)
 			expiredPings := 0
 			for oldID, sentAt := range dp.pendingPings {
-				if now.Sub(sentAt) > 12*time.Second {
+				elapsed := now.Sub(sentAt)
+				if elapsed > lossTimeout {
+					if _, counted := dp.lossCountedPings[oldID]; !counted {
+						dp.lossCountedPings[oldID] = struct{}{}
+						dp.loss.observe(true, smallProbeLossWeight, now)
+					}
+				}
+				if elapsed > 12*time.Second {
 					delete(dp.pendingPings, oldID)
+					delete(dp.lossCountedPings, oldID)
 					expiredPings++
 				}
 			}
 			expiredLarge := 0
 			for oldID, pp := range dp.pendingLarge {
-				if now.Sub(pp.sentAt) > 12*time.Second {
+				elapsed := now.Sub(pp.sentAt)
+				if elapsed > lossTimeout {
+					if _, counted := dp.lossCountedPings[oldID]; !counted {
+						dp.lossCountedPings[oldID] = struct{}{}
+						dp.loss.observe(true, largeProbeLossWeight, now)
+					}
+				}
+				if elapsed > 12*time.Second {
 					delete(dp.pendingLarge, oldID)
+					delete(dp.lossCountedPings, oldID)
 					expiredLarge++
 				}
 			}
@@ -5037,11 +5103,29 @@ func (e *Engine) probeAndEvaluateLinks() {
 		relaySwitchCooldown := ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 60*time.Second
 		relayAvailable := !bestRelay.IsZero()
 
-		// Check if relay is dramatically faster than direct WAN (NEVER kick a healthy same-LAN direct peer
-		// onto a public WAN relay due to Wi-Fi bulk-transfer bufferbloat!).
-		// Strong hysteresis on WAN: 8 consecutive probes (~32s), >=80ms & >=50% faster, 60s cooldown.
-		if !directIsLAN && directCtrlHealthy && relayAvailable && ps.directRTTMs > 0 && bestRelayRTT+80 < ps.directRTTMs && bestRelayRTT*10 < ps.directRTTMs*5 {
-			ps.relayBetterStreak++
+		directLoss := e.peerDirectLossRateLocked(ps)
+		directEffCost := int64(0)
+		if ps.directRTTMs > 0 {
+			directEffCost = effectiveEdgeCostMs(ps.directRTTMs, directLoss)
+		}
+
+		// Check if a loss-aware relay path is dramatically better than direct WAN (NEVER kick a healthy
+		// low-loss same-LAN direct peer onto a public WAN relay due to Wi-Fi bulk-transfer bufferbloat!).
+		// Two hysteresis-protected paths:
+		//  1. Pure effective-cost advantage (>=80ms & >=50% better): 8 consecutive ticks (~32s).
+		//  2. Direct link suffering sustained >=8% loss while relay is >=5% cleaner & >=20% (and >=40ms)
+		//     cheaper in loss-penalized effective cost: increments streak by +2 (~16s fast failover).
+		if (!directIsLAN || directLoss >= lossLANOverrideThreshold) && directCtrlHealthy && relayAvailable && directEffCost > 0 {
+			if directLoss >= lossDegradedThreshold &&
+				bestRelayLoss+lossImprovementMinDelta < directLoss &&
+				bestRelayScore+40 < directEffCost &&
+				bestRelayScore*10 < directEffCost*8 {
+				ps.relayBetterStreak += 2
+			} else if bestRelayScore+80 < directEffCost && bestRelayScore*10 < directEffCost*5 {
+				ps.relayBetterStreak++
+			} else {
+				ps.relayBetterStreak = 0
+			}
 		} else {
 			ps.relayBetterStreak = 0
 		}
@@ -5105,7 +5189,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 			} else if ps.relayBetterStreak >= 8 && relayAvailable && relaySwitchCooldown {
 				shouldSwitchToRelay = true
-				reason = fmt.Sprintf("relay_faster(%dms_vs_%dms)", bestRelayRTT, ps.directRTTMs)
+				reason = fmt.Sprintf("relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%)",
+					bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss))
 			}
 			if shouldSwitchToRelay {
 				e.mu.Unlock()
@@ -5193,6 +5278,29 @@ func (e *Engine) probeAndEvaluateLinks() {
 			// 2. Detect kernel WireGuard data-plane stall on direct-tls (e.g. half-open TLS data lane
 			//    or asymmetric peer state) even when control pings appear alive!
 			tlsWGStalled := e.checkLoopbackDataPlaneStalledLocked(pk, ps, ws, hasWGStats, now)
+			// 2b. If direct-tls is severely degraded by loss/latency while a much cleaner & cheaper relay exists,
+			//     proactively switch to relay (same hysteresis as direct/direct-nat).
+			if directCtrlHealthy && !tlsWGStalled && ps.relayBetterStreak >= 8 && relayAvailable && relaySwitchCooldown {
+				ps.linkMode = "relay"
+				ps.activeRelay = bestRelay
+				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
+				ps.relayEnteredAt = now
+				ps.betterRelayPathStreak = 0
+				if hasWGStats {
+					ps.relayInitRx = ws.RxBytes
+					ps.relayInitHS = ws.LatestHandshake
+				}
+				ps.lastLinkSwitch = now
+				ps.linkSwitchCount++
+				log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> relay:%s (reason=relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%))",
+					pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath),
+					bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss))
+				pathToBuild := cloneKeySlice(bestRelayPath)
+				e.mu.Unlock()
+				e.requestRelayCircuitPath(pathToBuild, pk)
+				needSync = true
+				continue
+			}
 			// 3. If TLS direct session drops, fails large-packet checks, or WG data plane stalls:
 			//    mark current TLS path unstable (keeping it alive while replacement warms up if still connected,
 			//    only closing if already dead!), dial a fresh redundant TLS/UDP replacement, and fail over!
@@ -5434,7 +5542,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.linkSwitchCount++
 				reason := "direct_nat_degraded"
 				if directCtrlHealthy {
-					reason = fmt.Sprintf("relay_faster(%dms_vs_%dms)", bestRelayRTT, ps.directRTTMs)
+					reason = fmt.Sprintf("relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%)",
+						bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss))
 				}
 				log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> relay:%s (reason=%s)",
 					pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath), reason)
@@ -5480,11 +5589,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 					wgProgressed := ws.RxBytes > ps.relayInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.relayInitHS))
 					if !wgFresh && !wgProgressed {
 						e.penalizeRelayPathLocked(ps, curPath, now)
-						altPath, altScore, _ := e.selectBestRelayPathLocked(pk, now)
+						altPath, altScore, _, altLoss := e.selectBestRelayPathWithLossLocked(pk, now)
 						if len(altPath) > 0 && !relayPathEqual(altPath, curPath) {
 							bestRelayPath = altPath
 							bestRelay = altPath[0]
-							bestRelayRTT = altScore
+							bestRelayScore = altScore
+							bestRelayLoss = altLoss
 							relayAvailable = true
 							curRelayHealthy = false
 							circuitBreakerTriggered = true
@@ -5505,7 +5615,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 			}
 
-			if directCtrlHealthy && (!curRelayHealthy || (ps.directOKStreak >= 2 && cooldownPassed && (bestRelay.IsZero() || ps.directRTTMs <= bestRelayRTT+25))) {
+			directBeatsRelay := bestRelay.IsZero() || (directEffCost > 0 && directEffCost <= bestRelayScore+25 &&
+				(directLoss < lossDegradedThreshold || directLoss <= bestRelayLoss+lossImprovementMinDelta))
+			if directCtrlHealthy && (!curRelayHealthy || (ps.directOKStreak >= 2 && cooldownPassed && directBeatsRelay)) {
 				if directIsTLS {
 					e.mu.Unlock()
 					localProxyEP, err := e.relays.GetOrCreate(pk)
@@ -5595,6 +5707,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.relayedSession = nil
 				}
 				ps.relayedFailStreak = 0
+				ps.betterRelayPathStreak = 0
 				ps.lastRelayedAttempt = time.Time{}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
@@ -5607,6 +5720,46 @@ func (e *Engine) probeAndEvaluateLinks() {
 				e.requestRelayCircuitPath(pathToBuild, pk)
 				needSync = true
 				continue
+			} else if curRelayHealthy && relayAvailable && !relayPathEqual(bestRelayPath, curPath) {
+				// Continuous loss-aware relay optimization: if another relay path is markedly better
+				// (either >=30% & >=50ms lower effective cost, or current relay is degraded >=8% loss
+				// while the alternate is >=5% cleaner & >=30ms cheaper), migrate smoothly after hysteresis.
+				_, curRelayScore, curRelayLoss := e.estimateRelayPathMetricsLocked(pk, curPath, now)
+				muchBetter := curRelayScore > 0 &&
+					((bestRelayScore+relayOptimizeMinGainMs < curRelayScore && bestRelayScore*10 < curRelayScore*7) ||
+						(curRelayLoss >= lossDegradedThreshold && bestRelayLoss+lossImprovementMinDelta < curRelayLoss && bestRelayScore+30 < curRelayScore))
+				if muchBetter {
+					ps.betterRelayPathStreak++
+				} else {
+					ps.betterRelayPathStreak = 0
+				}
+				if ps.betterRelayPathStreak >= relayOptimizeStreakRequired && relaySwitchCooldown {
+					oldRelay := ps.activeRelay
+					ps.activeRelay = bestRelay
+					ps.activeRelayPath = cloneKeySlice(bestRelayPath)
+					ps.relayEnteredAt = now
+					ps.betterRelayPathStreak = 0
+					if hasWGStats {
+						ps.relayInitRx = ws.RxBytes
+						ps.relayInitHS = ws.LatestHandshake
+					}
+					if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {
+						ps.relayedSession = nil
+					}
+					ps.lastLinkSwitch = now
+					ps.linkSwitchCount++
+					log.Printf("[link] peer=%s (%s) OPTIMIZE relay:%s (eff=%dms/loss=%.1f%%) -> relay:%s (eff=%dms/loss=%.1f%%)",
+						pk.Short(), ps.ip,
+						formatRelayPathShort(curPath), curRelayScore, lossFloatToPct1(curRelayLoss),
+						formatRelayPathShort(bestRelayPath), bestRelayScore, lossFloatToPct1(bestRelayLoss))
+					pathToBuild := cloneKeySlice(bestRelayPath)
+					e.mu.Unlock()
+					e.requestRelayCircuitPath(pathToBuild, pk)
+					needSync = true
+					continue
+				}
+			} else if curRelayHealthy {
+				ps.betterRelayPathStreak = 0
 			} else if !directCtrlHealthy && !curRelayHealthy && !relayAvailable && !relayedCtrlHealthy &&
 				(ps.lastSeen.IsZero() || now.Sub(ps.lastSeen) >= relayOfflineDropGrace) {
 				// Neither direct nor ANY relay path is alive (e.g. local node is offline or peer went offline):
@@ -6252,6 +6405,11 @@ func (e *Engine) Status() StatusSnapshot {
 			}
 			st.DirectReachable = ps.directSession != nil && time.Since(ps.lastDirectPong) < 25*time.Second
 			st.DirectRTTMs = ps.directRTTMs
+			directLoss := e.peerDirectLossRateLocked(ps)
+			st.DirectLossPct = lossFloatToPct1(directLoss)
+			if ps.directRTTMs > 0 {
+				st.DirectEffRTTMs = effectiveEdgeCostMs(ps.directRTTMs, directLoss)
+			}
 			st.LinkSwitchCount = ps.linkSwitchCount
 			if !ps.lastSeen.IsZero() {
 				st.LastSeenAgo = time.Since(ps.lastSeen).Round(time.Second).String()
@@ -6272,7 +6430,10 @@ func (e *Engine) Status() StatusSnapshot {
 					st.RelayPath[i] = rk.Base64()
 				}
 				st.ActiveEndpoint = ps.activeEndpoint
-				st.RelayRTTMs = e.estimateRelayPathRTTLocked(pk, path, time.Now())
+				rRaw, rEff, rLoss := e.estimateRelayPathMetricsLocked(pk, path, time.Now())
+				st.RelayRTTMs = rRaw
+				st.RelayEffRTTMs = rEff
+				st.RelayLossPct = lossFloatToPct1(rLoss)
 			} else if ps.linkMode == "direct-tls" {
 				st.LinkMode = "direct-tls"
 				st.ActiveEndpoint = ps.activeEndpoint
@@ -6306,6 +6467,11 @@ func (e *Engine) Status() StatusSnapshot {
 					if ageSec < 0 {
 						ageSec = 0
 					}
+					dpLoss := dp.loss.rate()
+					var dpEff int64
+					if dp.rttMs > 0 {
+						dpEff = effectiveEdgeCostMs(dp.rttMs, dpLoss)
+					}
 					dps = append(dps, DirectPathStatus{
 						Key:             dp.key,
 						Transport:       dp.transport,
@@ -6316,6 +6482,10 @@ func (e *Engine) Status() StatusSnapshot {
 						LargeOK:         dp.largeOK,
 						AgeSeconds:      ageSec,
 						RTTMs:           dp.rttMs,
+						LossPct:         lossFloatToPct1(dpLoss),
+						FastLossPct:     lossFloatToPct1(dp.loss.fastRate()),
+						SlowLossPct:     lossFloatToPct1(dp.loss.slowRate()),
+						EffRTTMs:        dpEff,
 						TxBytes:         dp.txBytes,
 						RxBytes:         dp.rxBytes,
 						ConsecDataBytes: dp.consecDataBytes,

@@ -199,7 +199,16 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 		ps.directFailStreak = 0
 		ps.directLargeFailStreak = 0
 		ps.staleWGResyncStreak = 0
+		ps.betterRelayPathStreak = 0
 		ps.directRTTMs = 0
+		ps.directLoss.reset()
+		clear(ps.lossCountedPings)
+		for _, dp := range ps.directPaths {
+			if dp != nil {
+				dp.loss.reset()
+				clear(dp.lossCountedPings)
+			}
+		}
 
 		// Reset WG stall timers so offline duration NEVER triggers immediate false 2m backoffs on recovery!
 		ps.directEnteredAt = time.Time{}

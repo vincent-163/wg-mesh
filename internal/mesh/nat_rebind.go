@@ -721,6 +721,16 @@ func (e *Engine) promoteCanaryUDPConn(
 		ps.directUDPFailedUntil = time.Time{}
 		clear(ps.pendingPings)
 		clear(ps.pendingLargeProbes)
+		clear(ps.lossCountedPings)
+		ps.directLoss.reset()
+		for _, dp := range ps.directPaths {
+			if dp != nil {
+				clear(dp.pendingPings)
+				clear(dp.pendingLarge)
+				clear(dp.lossCountedPings)
+				dp.loss.reset()
+			}
+		}
 		if ps.wanEndpoint != "" {
 			if _, dup := seenEP[ps.wanEndpoint]; !dup {
 				seenEP[ps.wanEndpoint] = struct{}{}

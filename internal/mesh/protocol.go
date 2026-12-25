@@ -111,7 +111,8 @@ type GossipPeer struct {
 	MultiHopCap        bool     `json:"multi_hop_cap,omitempty"`
 	LANEndpoints       []string `json:"lan_endpoints,omitempty"`
 	WGPort             uint16   `json:"wg_port,omitempty"`
-	DirectRTTMs        int64    `json:"direct_rtt_ms,omitempty"` // RTT from sender to this peer (>0 means sender can relay to it!)
+	DirectRTTMs        int64    `json:"direct_rtt_ms,omitempty"`     // RTT from sender to this peer (>0 means sender can relay to it!)
+	DirectLossBP       uint16   `json:"direct_loss_bp,omitempty"`    // EWMA loss rate in basis points (0..10000 => 0..100%)
 	DirectReachable    bool     `json:"direct_reachable,omitempty"`
 	TLSEndpoints       []string `json:"tls_endpoints,omitempty"`
 	TLSSNI             string   `json:"tls_sni,omitempty"`
@@ -121,6 +122,7 @@ type GossipPeer struct {
 type LSAEdge struct {
 	PeerPub string `json:"p"`
 	RTTMs   int64  `json:"r"`
+	LossBP  uint16 `json:"l,omitempty"` // EWMA loss in basis points (0..10000 => 0.00%..100.00%)
 	NAT     bool   `json:"n,omitempty"`
 }
 

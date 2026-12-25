@@ -346,16 +346,22 @@ func cmdStatus(args []string) {
 		fmt.Println("  (none yet)")
 		return
 	}
-	fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-9s %-10s %s\n",
-		"IP", "HOST", "MODE", "ENDPOINT", "RTT(ms)", "PQ", "WG_HS", "PQ_ID")
+	fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-7s %-9s %-10s %s\n",
+		"IP", "HOST", "MODE", "ENDPOINT", "RTT(ms)", "LOSS", "PQ", "WG_HS", "PQ_ID")
 	for _, p := range st.Peers {
 		hs := p.WGHandshakeAgo
 		if hs == "" {
 			hs = "-"
 		}
 		rtt := fmt.Sprintf("%d", p.DirectRTTMs)
+		lossPct := p.DirectLossPct
 		if (strings.HasPrefix(p.LinkMode, "relay:") || strings.HasPrefix(p.LinkMode, "relay-tls:")) && p.RelayRTTMs > 0 {
 			rtt = fmt.Sprintf("%d(r)", p.RelayRTTMs)
+			lossPct = p.RelayLossPct
+		}
+		lossStr := "0%"
+		if lossPct >= 0.1 {
+			lossStr = fmt.Sprintf("%.1f%%", lossPct)
 		}
 		pqState := p.PQState
 		if pqState == "" {
@@ -380,8 +386,8 @@ func cmdStatus(args []string) {
 			}
 			modeDisp = fmt.Sprintf("%s[%du+%dt]", p.LinkMode, uCnt, tCnt)
 		}
-		fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-9s %-10s %s\n",
-			p.IP, p.Hostname, modeDisp, p.ActiveEndpoint, rtt, pqState, hs, idShort)
+		fmt.Printf("  %-15s %-22s %-18s %-22s %-8s %-7s %-9s %-10s %s\n",
+			p.IP, p.Hostname, modeDisp, p.ActiveEndpoint, rtt, lossStr, pqState, hs, idShort)
 	}
 }
 

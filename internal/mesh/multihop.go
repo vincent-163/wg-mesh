@@ -27,6 +27,7 @@ const (
 type storedLSAEdge struct {
 	peerPub crypto.Key
 	rttMs   int64
+	lossBP  uint16 // EWMA loss rate in basis points (0..10000 => 0.00%..100.00%)
 	nat     bool
 }
 
@@ -111,18 +112,22 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 		if ps.directSession == nil || ps.directSession.sess == nil || ps.directSession.sess.IsExpired() {
 			continue
 		}
-		if now.Sub(ps.lastDirectPong) >= 20*time.Second || ps.directFailStreak > 0 || ps.directRTTMs <= 0 {
+		if now.Sub(ps.lastDirectPong) >= 25*time.Second || ps.directFailStreak >= 4 ||
+			ps.directLargeFailStreak >= largeProbeFailThreshold || ps.directRTTMs <= 0 {
 			continue
 		}
 		edges = append(edges, storedLSAEdge{
 			peerPub: pk,
 			rttMs:   ps.directRTTMs,
+			lossBP:  e.peerDirectLossBPLocked(ps),
 			nat:     ps.peerBehindNAT || e.isPrivateLANAddr(ps.directSession.remoteAddr),
 		})
 	}
 	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].rttMs != edges[j].rttMs {
-			return edges[i].rttMs < edges[j].rttMs
+		ci := effectiveEdgeCostMs(edges[i].rttMs, lossBPToFloat(edges[i].lossBP))
+		cj := effectiveEdgeCostMs(edges[j].rttMs, lossBPToFloat(edges[j].lossBP))
+		if ci != cj {
+			return ci < cj
 		}
 		return edges[i].peerPub.Base64() < edges[j].peerPub.Base64()
 	})
@@ -215,9 +220,14 @@ func (e *Engine) ingestLSAsLocked(incoming []NodeLSA, now time.Time) {
 			if rtt > 10000 {
 				rtt = 10000
 			}
+			lossBP := re.LossBP
+			if lossBP > 10000 {
+				lossBP = 10000
+			}
 			edges = append(edges, storedLSAEdge{
 				peerPub: epk,
 				rttMs:   rtt,
+				lossBP:  lossBP,
 				nat:     re.NAT,
 			})
 		}
@@ -251,6 +261,7 @@ func (e *Engine) buildLSABatchesLocked(now time.Time) []*ControlMsg {
 			wEdges = append(wEdges, LSAEdge{
 				PeerPub: ed.peerPub.Base64(),
 				RTTMs:   ed.rttMs,
+				LossBP:  ed.lossBP,
 				NAT:     ed.nat,
 			})
 		}
@@ -282,8 +293,8 @@ func (e *Engine) buildLSABatchesLocked(now time.Time) []*ControlMsg {
 	var cur []NodeLSA
 	curBudget := 0
 	for _, lsa := range wireLSAs {
-		// Approximate JSON size: ~120B header + ~75B per edge.
-		est := 120 + len(lsa.Edges)*75
+		// Approximate JSON size: ~120B header + ~85B per edge (including optional loss_bp).
+		est := 120 + len(lsa.Edges)*85
 		if len(cur) > 0 && (curBudget+est > 900 || len(cur) >= 2) {
 			batches = append(batches, &ControlMsg{
 				Type: MsgPeerExchange,
@@ -347,10 +358,22 @@ func (e *Engine) selectBestRelayPath(targetPub crypto.Key) ([]crypto.Key, int64,
 	return e.selectBestRelayPathLocked(targetPub, time.Now())
 }
 
+// selectBestRelayPathLocked wraps selectBestRelayPathWithLossLocked for callers that only need
+// (relayPath, compositeScoreMs, rawRTTMs).
 func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) ([]crypto.Key, int64, int64) {
+	path, score, rawRTT, _ := e.selectBestRelayPathWithLossLocked(targetPub, now)
+	return path, score, rawRTT
+}
+
+// selectBestRelayPathWithLossLocked runs loss-aware Dijkstra over local direct neighbors,
+// received LSAs, and legacy 1-hop relayCandidates.
+// Edge weights use effectiveEdgeCostMs(rttMs, lossRate) + relay/hop penalties so high-loss edges
+// are naturally avoided even when their raw RTT appears low.
+// Returns (relayPath, compositeScoreMs, rawRTTMs, endToEndLossRate).
+func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now time.Time) ([]crypto.Key, int64, int64, float64) {
 	selfPub := e.wgMgr.PublicKey()
 	if targetPub.IsZero() || targetPub == selfPub {
-		return nil, 0, 0
+		return nil, 0, 0, 0
 	}
 	ps := e.peers[targetPub]
 	e.clearExpiredRelayPenaltiesLocked(ps, now)
@@ -359,6 +382,7 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		to        crypto.Key
 		scoreCost int64
 		rttCost   int64
+		lossRate  float64
 	}
 
 	// Determine whether a relay node can act as an intermediate hop in a >=2-hop relay chain.
@@ -410,18 +434,19 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		if hop1 <= 0 {
 			hop1 = 10
 		}
+		hop1Loss := e.peerDirectLossRateLocked(rps)
 		behindNAT := rps.peerBehindNAT || e.isPrivateLANAddr(rps.directSession.remoteAddr)
 		// If we have a fresh LSA for rPub that explicitly disabled AllowRelay, skip it.
 		if lsa, ok := e.lsas[rPub]; ok && now.Sub(lsa.receivedAt) <= lsaTTL && !lsa.allowRelay {
 			continue
 		}
-		score := hop1 + relayNodePenalty(rPub, behindNAT)
-		adj[selfPub] = append(adj[selfPub], graphEdge{to: rPub, scoreCost: score, rttCost: hop1})
+		score := effectiveEdgeCostMs(hop1, hop1Loss) + relayNodePenalty(rPub, behindNAT)
+		adj[selfPub] = append(adj[selfPub], graphEdge{to: rPub, scoreCost: score, rttCost: hop1, lossRate: hop1Loss})
 		firstHopSet[rPub] = struct{}{}
 	}
 
 	// 2. Legacy 1-hop relayCandidates (supports relays that do not yet emit LSAs).
-	addedEdge := make(map[relayCircuitKey]int64) // (from, to) -> best raw RTT already added
+	addedEdge := make(map[relayCircuitKey]int64) // (from, to) -> best effective edge cost already added
 	if ps != nil {
 		for rPub, rc := range ps.relayCandidates {
 			if now.Sub(rc.lastSeen) > lsaTTL {
@@ -434,13 +459,16 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 			if rtt <= 0 {
 				rtt = 10
 			}
+			loss := lossBPToFloat(rc.lossBP)
+			effCost := effectiveEdgeCostMs(rtt, loss)
 			key := relayCircuitKey{srcPub: rPub, destPub: targetPub}
-			if prev, exists := addedEdge[key]; !exists || rtt < prev {
-				addedEdge[key] = rtt
+			if prev, exists := addedEdge[key]; !exists || effCost < prev {
+				addedEdge[key] = effCost
 				adj[rPub] = append(adj[rPub], graphEdge{
 					to:        targetPub,
-					scoreCost: rtt,
+					scoreCost: effCost,
 					rttCost:   rtt,
+					lossRate:  loss,
 				})
 			}
 		}
@@ -459,15 +487,18 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 			if rtt <= 0 {
 				rtt = 10
 			}
+			loss := lossBPToFloat(ed.lossBP)
+			effCost := effectiveEdgeCostMs(rtt, loss)
 			if ed.peerPub == targetPub {
 				// Final hop R_k -> targetPub
 				key := relayCircuitKey{srcPub: origin, destPub: targetPub}
-				if prev, exists := addedEdge[key]; !exists || rtt < prev {
-					addedEdge[key] = rtt
+				if prev, exists := addedEdge[key]; !exists || effCost < prev {
+					addedEdge[key] = effCost
 					adj[origin] = append(adj[origin], graphEdge{
 						to:        targetPub,
-						scoreCost: rtt,
+						scoreCost: effCost,
 						rttCost:   rtt,
+						lossRate:  loss,
 					})
 				}
 				continue
@@ -480,11 +511,12 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 			if !hasNextLSA || nextLSA == nil || now.Sub(nextLSA.receivedAt) > lsaTTL || !nextLSA.allowRelay || !nextLSA.multiHopCap {
 				continue
 			}
-			score := rtt + multiHopCostMs + relayNodePenalty(ed.peerPub, nextLSA.behindNAT || ed.nat)
+			score := effCost + multiHopCostMs + relayNodePenalty(ed.peerPub, nextLSA.behindNAT || ed.nat)
 			adj[origin] = append(adj[origin], graphEdge{
 				to:        ed.peerPub,
 				scoreCost: score,
 				rttCost:   rtt,
+				lossRate:  loss,
 			})
 		}
 	}
@@ -495,19 +527,21 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		hops int
 	}
 	type stateVal struct {
-		score int64
-		rtt   int64
-		prev  stateKey
+		score    int64
+		rtt      int64
+		survival float64
+		prev     stateKey
 	}
 
 	dist := make(map[stateKey]stateVal)
 	visited := make(map[stateKey]bool)
 	start := stateKey{node: selfPub, hops: 0}
-	dist[start] = stateVal{score: 0, rtt: 0}
+	dist[start] = stateVal{score: 0, rtt: 0, survival: 1.0}
 
 	var bestTargetState stateKey
 	bestTargetScore := int64(1 << 60)
 	bestTargetRTT := int64(0)
+	bestTargetSurvival := 1.0
 	foundTarget := false
 
 	for {
@@ -536,6 +570,7 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 			if curVal.score < bestTargetScore {
 				bestTargetScore = curVal.score
 				bestTargetRTT = curVal.rtt
+				bestTargetSurvival = curVal.survival
 				bestTargetState = cur
 				foundTarget = true
 			}
@@ -543,6 +578,10 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		}
 
 		for _, ed := range adj[cur.node] {
+			edgeSurv := 1.0 - ed.lossRate
+			if edgeSurv < 0 {
+				edgeSurv = 0
+			}
 			if ed.to == targetPub {
 				if cur.hops < 1 || cur.hops > MaxMultiHopRelays {
 					continue
@@ -551,8 +590,9 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 				nextKey := stateKey{node: targetPub, hops: cur.hops}
 				newScore := curVal.score + ed.scoreCost
 				newRTT := curVal.rtt + ed.rttCost
+				newSurv := curVal.survival * edgeSurv
 				if old, exists := dist[nextKey]; !exists || newScore < old.score {
-					dist[nextKey] = stateVal{score: newScore, rtt: newRTT, prev: cur}
+					dist[nextKey] = stateVal{score: newScore, rtt: newRTT, survival: newSurv, prev: cur}
 				}
 				continue
 			}
@@ -575,8 +615,9 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 			nextKey := stateKey{node: ed.to, hops: nextHops}
 			newScore := curVal.score + ed.scoreCost
 			newRTT := curVal.rtt + ed.rttCost
+			newSurv := curVal.survival * edgeSurv
 			if old, exists := dist[nextKey]; !exists || newScore < old.score {
-				dist[nextKey] = stateVal{score: newScore, rtt: newRTT, prev: cur}
+				dist[nextKey] = stateVal{score: newScore, rtt: newRTT, survival: newSurv, prev: cur}
 			}
 		}
 	}
@@ -591,7 +632,11 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 			rev[i], rev[j] = rev[j], rev[i]
 		}
 		if len(rev) >= 1 && len(rev) <= MaxMultiHopRelays {
-			return rev, bestTargetScore, bestTargetRTT
+			pathLoss := 1.0 - bestTargetSurvival
+			if pathLoss < 0 {
+				pathLoss = 0
+			}
+			return rev, bestTargetScore, bestTargetRTT, pathLoss
 		}
 	}
 
@@ -600,14 +645,15 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		if ent, ok := e.inboundMultiHopPaths[targetPub]; ok && now.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 {
 			first := ent.relays[0]
 			if rps, okR := e.peers[first]; okR && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < 25*time.Second {
+				hop1Loss := e.peerDirectLossRateLocked(rps)
 				rtt := rps.directRTTMs + int64(len(ent.relays))*25
-				score := rtt
+				score := effectiveEdgeCostMs(rps.directRTTMs, hop1Loss) + int64(len(ent.relays))*25
 				for _, r := range ent.relays {
 					if e.isRelayPenalizedLocked(ps, r, now) {
 						score += relayBreakerPenaltyMs
 					}
 				}
-				return cloneKeySlice(ent.relays), score, rtt
+				return cloneKeySlice(ent.relays), score, rtt, hop1Loss
 			}
 		}
 	}
@@ -619,27 +665,31 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 		rp := ps.relayedSession.viaRelay
 		if rps, ok := e.peers[rp]; ok && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < 25*time.Second {
 			relayReachesTarget := false
+			var hop2Loss float64
 			if rc, okRC := ps.relayCandidates[rp]; okRC && now.Sub(rc.lastSeen) <= lsaTTL {
 				relayReachesTarget = true
+				hop2Loss = lossBPToFloat(rc.lossBP)
 			} else if lsa, okL := e.lsas[rp]; okL && lsa != nil && now.Sub(lsa.receivedAt) <= lsaTTL && lsa.allowRelay {
 				for _, ed := range lsa.edges {
 					if ed.peerPub == targetPub {
 						relayReachesTarget = true
+						hop2Loss = lossBPToFloat(ed.lossBP)
 						break
 					}
 				}
 			}
 			if relayReachesTarget {
+				hop1Loss := e.peerDirectLossRateLocked(rps)
 				rtt := rps.directRTTMs + 20
-				score := rtt
+				score := effectiveEdgeCostMs(rps.directRTTMs, hop1Loss) + effectiveEdgeCostMs(20, hop2Loss)
 				if e.isRelayPenalizedLocked(ps, rp, now) {
 					score += relayBreakerPenaltyMs
 				}
-				return []crypto.Key{rp}, score, rtt
+				return []crypto.Key{rp}, score, rtt, combinePathLoss(hop1Loss, hop2Loss)
 			}
 		}
 	}
-	return nil, 0, 0
+	return nil, 0, 0, 0
 }
 
 // isRelayPathHealthyLocked checks whether every hop of relayPath [R1, ..., Rk] -> targetPub
@@ -715,43 +765,116 @@ func (e *Engine) isRelayPathHealthyLocked(targetPub crypto.Key, relayPath []cryp
 	return false
 }
 
-// estimateRelayPathRTTLocked sums the estimated RTT along relayPath -> targetPub.
+// estimateRelayPathRTTLocked sums the estimated raw RTT along relayPath -> targetPub.
 func (e *Engine) estimateRelayPathRTTLocked(targetPub crypto.Key, relayPath []crypto.Key, now time.Time) int64 {
+	rawRTT, _, _ := e.estimateRelayPathMetricsLocked(targetPub, relayPath, now)
+	return rawRTT
+}
+
+// estimateRelayPathMetricsLocked computes (rawRTTMs, compositeScoreMs, endToEndLossRate) along
+// relayPath [R1, ..., Rk] -> targetPub using the exact same loss-aware edge cost & penalties
+// as selectBestRelayPathWithLossLocked.
+func (e *Engine) estimateRelayPathMetricsLocked(targetPub crypto.Key, relayPath []crypto.Key, now time.Time) (int64, int64, float64) {
 	if len(relayPath) == 0 {
-		return 0
+		return 0, 0, 0
 	}
-	var total int64
-	if rps, ok := e.peers[relayPath[0]]; ok && rps != nil && rps.directRTTMs > 0 {
-		total += rps.directRTTMs
-	} else {
-		total += 10
-	}
-	if len(relayPath) == 1 {
-		if ps, ok := e.peers[targetPub]; ok && ps != nil {
-			if rc, okRC := ps.relayCandidates[relayPath[0]]; okRC && rc.rttMs > 0 {
-				return total + rc.rttMs
-			}
+	ps := e.peers[targetPub]
+	var totalRTT int64
+	var totalScore int64
+	surv := 1.0
+
+	hop1RTT := int64(10)
+	var hop1Loss float64
+	var hop1NAT bool
+	if rps, ok := e.peers[relayPath[0]]; ok && rps != nil {
+		if rps.directRTTMs > 0 {
+			hop1RTT = rps.directRTTMs
+		}
+		hop1Loss = e.peerDirectLossRateLocked(rps)
+		if rps.directSession != nil {
+			hop1NAT = rps.peerBehindNAT || e.isPrivateLANAddr(rps.directSession.remoteAddr)
+		} else {
+			hop1NAT = rps.peerBehindNAT
 		}
 	}
+	totalRTT += hop1RTT
+	totalScore += effectiveEdgeCostMs(hop1RTT, hop1Loss)
+	if hop1NAT {
+		totalScore += relayNATPenaltyMs
+	}
+	if e.isRelayPenalizedLocked(ps, relayPath[0], now) {
+		totalScore += relayBreakerPenaltyMs
+	}
+	surv *= (1.0 - hop1Loss)
+
 	for i := 0; i < len(relayPath); i++ {
 		var next crypto.Key
-		if i+1 < len(relayPath) {
+		isFinal := i+1 == len(relayPath)
+		if !isFinal {
 			next = relayPath[i+1]
 		} else {
 			next = targetPub
 		}
 		hopRTT := int64(20)
+		var hopLoss float64
+		var hopNAT bool
+		foundEdge := false
 		if lsa, ok := e.lsas[relayPath[i]]; ok && lsa != nil && now.Sub(lsa.receivedAt) <= lsaTTL {
 			for _, ed := range lsa.edges {
 				if ed.peerPub == next && ed.rttMs > 0 {
 					hopRTT = ed.rttMs
+					hopLoss = lossBPToFloat(ed.lossBP)
+					hopNAT = ed.nat
+					foundEdge = true
 					break
 				}
 			}
 		}
-		total += hopRTT
+		if !foundEdge && len(relayPath) == 1 && isFinal && ps != nil {
+			if rc, okRC := ps.relayCandidates[relayPath[0]]; okRC && rc.rttMs > 0 {
+				hopRTT = rc.rttMs
+				hopLoss = lossBPToFloat(rc.lossBP)
+			}
+		}
+		totalRTT += hopRTT
+		totalScore += effectiveEdgeCostMs(hopRTT, hopLoss)
+		if !isFinal {
+			totalScore += multiHopCostMs
+			nextBehindNAT := hopNAT
+			if nextLSA, ok := e.lsas[next]; ok && nextLSA != nil && now.Sub(nextLSA.receivedAt) <= lsaTTL {
+				nextBehindNAT = nextBehindNAT || nextLSA.behindNAT
+			}
+			if nextBehindNAT {
+				totalScore += relayNATPenaltyMs
+			}
+			if e.isRelayPenalizedLocked(ps, next, now) {
+				totalScore += relayBreakerPenaltyMs
+			}
+		}
+		surv *= (1.0 - hopLoss)
 	}
-	return total
+	pathLoss := 1.0 - surv
+	if pathLoss < 0 {
+		pathLoss = 0
+	}
+	return totalRTT, totalScore, pathLoss
+}
+
+// peerDirectLossRateLocked returns the effective EWMA loss rate [0, 1] of peer ps's primary direct link.
+func (e *Engine) peerDirectLossRateLocked(ps *peerState) float64 {
+	if ps == nil {
+		return 0
+	}
+	if ps.directSession != nil && ps.directPaths != nil {
+		if dp := ps.directPaths[directPathKeyForSession(ps.directSession)]; dp != nil && dp.loss.hasSamples() {
+			return dp.loss.rate()
+		}
+	}
+	return ps.directLoss.rate()
+}
+
+func (e *Engine) peerDirectLossBPLocked(ps *peerState) uint16 {
+	return lossFloatToBP(e.peerDirectLossRateLocked(ps))
 }
 
 func (e *Engine) recordInboundMultiHopPathLocked(remotePub crypto.Key, relays []crypto.Key, now time.Time) {

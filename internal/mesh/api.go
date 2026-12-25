@@ -60,10 +60,14 @@ type DirectPathStatus struct {
 	Primary         bool   `json:"primary"`
 	Proven          bool   `json:"proven"`
 	Unstable        bool   `json:"unstable,omitempty"`
-	LargeOK         bool   `json:"large_ok"`
-	AgeSeconds      int64  `json:"age_seconds"`
-	RTTMs           int64  `json:"rtt_ms"`
-	TxBytes         uint64 `json:"tx_bytes"`
+	LargeOK         bool    `json:"large_ok"`
+	AgeSeconds      int64   `json:"age_seconds"`
+	RTTMs           int64   `json:"rtt_ms"`
+	LossPct         float64 `json:"loss_pct,omitempty"`
+	FastLossPct     float64 `json:"fast_loss_pct,omitempty"`
+	SlowLossPct     float64 `json:"slow_loss_pct,omitempty"`
+	EffRTTMs        int64   `json:"eff_rtt_ms,omitempty"`
+	TxBytes         uint64  `json:"tx_bytes"`
 	RxBytes         uint64 `json:"rx_bytes"`
 	ConsecDataBytes uint64 `json:"consec_data_bytes"`
 	ConsecDataPkts  uint64 `json:"consec_data_pkts"`
@@ -86,9 +90,13 @@ type PeerStatus struct {
 	DirectPaths     []DirectPathStatus `json:"direct_paths,omitempty"`
 	DirectReachable bool     `json:"direct_reachable"`
 	DirectRTTMs     int64    `json:"direct_rtt_ms"`
+	DirectLossPct   float64  `json:"direct_loss_pct,omitempty"`
+	DirectEffRTTMs  int64    `json:"direct_eff_rtt_ms,omitempty"`
 	RelayVia        string   `json:"relay_via,omitempty"`
 	RelayPath       []string `json:"relay_path,omitempty"`
 	RelayRTTMs      int64    `json:"relay_rtt_ms,omitempty"`
+	RelayLossPct    float64  `json:"relay_loss_pct,omitempty"`
+	RelayEffRTTMs   int64    `json:"relay_eff_rtt_ms,omitempty"`
 	WGHandshakeAgo  string `json:"wg_handshake_ago,omitempty"`
 	WGRxBytes       uint64 `json:"wg_rx_bytes"`
 	WGTxBytes       uint64 `json:"wg_tx_bytes"`

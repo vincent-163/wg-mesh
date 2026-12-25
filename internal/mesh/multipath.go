@@ -54,8 +54,10 @@ type directPath struct {
 	unstable        bool
 	degradedAt      time.Time
 	provenLogged    bool
-	pendingPings    map[uint64]time.Time
-	pendingLarge    map[uint64]pendingPing
+	pendingPings     map[uint64]time.Time
+	pendingLarge     map[uint64]pendingPing
+	lossCountedPings map[uint64]struct{}
+	loss             lossTracker
 }
 
 func directPathKey(src *net.UDPAddr, tlsChanID string) string {
@@ -188,10 +190,12 @@ func (e *Engine) ensureDirectPathsMapLocked(ps *peerState, now time.Time) {
 					failStreak:      ps.directFailStreak,
 					okStreak:        ps.directOKStreak,
 					largeOK:         ps.directLargeOK,
-					largeFailStreak: ps.directLargeFailStreak,
-					unstable:        ps.directFailStreak >= 2 || ps.directLargeFailStreak >= largeProbeFailThreshold,
-					pendingPings:    make(map[uint64]time.Time),
-					pendingLarge:    make(map[uint64]pendingPing),
+					largeFailStreak:  ps.directLargeFailStreak,
+					unstable:         ps.directFailStreak >= 2 || ps.directLargeFailStreak >= largeProbeFailThreshold,
+					pendingPings:     make(map[uint64]time.Time),
+					pendingLarge:     make(map[uint64]pendingPing),
+					lossCountedPings: make(map[uint64]struct{}),
+					loss:             ps.directLoss,
 				}
 			} else {
 				if !ps.lastDirectPong.IsZero() && (ps.lastDirectPong.After(existing.lastPongAt) || ps.directFailStreak >= 2) {
@@ -271,18 +275,22 @@ func (e *Engine) upsertDirectPathLocked(ps *peerState, as *activeSession, now ti
 		if dp.pendingLarge == nil {
 			dp.pendingLarge = make(map[uint64]pendingPing)
 		}
+		if dp.lossCountedPings == nil {
+			dp.lossCountedPings = make(map[uint64]struct{})
+		}
 	} else {
 		dp = &directPath{
-			key:          key,
-			transport:    tr,
-			session:      as,
-			remoteAddr:   as.remoteAddr,
-			tlsChannelID: as.tlsChannelID,
-			createdAt:    now,
-			lastPongAt:   now,
-			okStreak:     1,
-			pendingPings: make(map[uint64]time.Time),
-			pendingLarge: make(map[uint64]pendingPing),
+			key:              key,
+			transport:        tr,
+			session:          as,
+			remoteAddr:       as.remoteAddr,
+			tlsChannelID:     as.tlsChannelID,
+			createdAt:        now,
+			lastPongAt:       now,
+			okStreak:         1,
+			pendingPings:     make(map[uint64]time.Time),
+			pendingLarge:     make(map[uint64]pendingPing),
+			lossCountedPings: make(map[uint64]struct{}),
 		}
 		ps.directPaths[key] = dp
 	}
@@ -417,6 +425,7 @@ func (e *Engine) syncPrimaryMirrorLocked(ps *peerState, primary *directPath) {
 	ps.directLargeOK = primary.largeOK
 	ps.lastLargePong = primary.lastLargePongAt
 	ps.directLargeFailStreak = primary.largeFailStreak
+	ps.directLoss = primary.loss
 	if primary.transport == "udp" && primary.remoteAddr != nil {
 		ps.controlEndpoint = primary.remoteAddr.String()
 		if !e.isPrivateLANIP(primary.remoteAddr.IP) {
@@ -482,11 +491,22 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			candidate = healthyBest
 		}
 	} else {
-		// Even when primary is healthy, promote a proven LAN path over WAN/TLS, or a proven TLS path when PreferTLSWAN=true.
+		// Even when primary is healthy, promote a proven LAN path over WAN/TLS, a proven TLS path when
+		// PreferTLSWAN=true, or a markedly cleaner proven path when primary is suffering sustained loss.
 		curIsLAN := primary.transport == "udp" && primary.remoteAddr != nil && e.isPrivateLANIP(primary.remoteAddr.IP)
 		if provenBest != nil && provenBest != primary {
 			candIsLAN := provenBest.transport == "udp" && provenBest.remoteAddr != nil && e.isPrivateLANIP(provenBest.remoteAddr.IP)
-			if (!curIsLAN && candIsLAN) || (e.cfg.PreferTLSWAN && !curIsLAN && primary.transport == "udp" && provenBest.transport == "tls") {
+			primLoss := primary.loss.rate()
+			candLoss := provenBest.loss.rate()
+			primEff := effectiveEdgeCostMs(primary.rttMs, primLoss)
+			candEff := effectiveEdgeCostMs(provenBest.rttMs, candLoss)
+			lossPromotion := primLoss >= lossDegradedThreshold &&
+				candLoss+lossImprovementMinDelta < primLoss &&
+				candEff+30 < primEff &&
+				(ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 30*time.Second)
+			if (!curIsLAN && candIsLAN) ||
+				(e.cfg.PreferTLSWAN && !curIsLAN && primary.transport == "udp" && provenBest.transport == "tls") ||
+				(!curIsLAN && lossPromotion) {
 				candidate = provenBest
 			}
 		}
@@ -603,8 +623,12 @@ func (e *Engine) isPathBetterLocked(a, b *directPath, now time.Time) bool {
 	if a.largeOK != b.largeOK {
 		return a.largeOK
 	}
-	if a.rttMs > 0 && b.rttMs > 0 && a.rttMs != b.rttMs {
-		return a.rttMs < b.rttMs
+	if a.rttMs > 0 && b.rttMs > 0 {
+		aEff := effectiveEdgeCostMs(a.rttMs, a.loss.rate())
+		bEff := effectiveEdgeCostMs(b.rttMs, b.loss.rate())
+		if aEff != bEff {
+			return aEff < bEff
+		}
 	}
 	return a.consecDataBytes > b.consecDataBytes
 }
