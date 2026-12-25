@@ -1063,6 +1063,7 @@ func (m *Manager) runMaintenance(now time.Time) {
 	}
 	m.mu.RUnlock()
 
+	var toClose []*peerChannel
 	var toPrune []string
 	for _, ch := range chs {
 		ch.mu.Lock()
@@ -1070,9 +1071,9 @@ func (m *Manager) runMaintenance(now time.Time) {
 		idle := now.Sub(ch.lastActive) > idleChannelTTL
 		deadIdle := activeConns == 0 && now.Sub(ch.lastActive) > 60*time.Second
 		isRedundantOut := ch.outbound && indexByte(ch.id, '#') >= 0
-		if (!ch.outbound && deadIdle) || (isRedundantOut && deadIdle) {
-			ch.closed = true
+		if (!ch.outbound && (deadIdle || idle)) || (isRedundantOut && (deadIdle || idle)) || (ch.outbound && !isRedundantOut && activeConns == 0 && idle) {
 			toPrune = append(toPrune, ch.id)
+			toClose = append(toClose, ch)
 			ch.mu.Unlock()
 			continue
 		}
@@ -1105,6 +1106,9 @@ func (m *Manager) runMaintenance(now time.Time) {
 			delete(m.channels, id)
 		}
 		m.mu.Unlock()
+		for _, ch := range toClose {
+			ch.closeAll()
+		}
 	}
 }
 

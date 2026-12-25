@@ -468,6 +468,71 @@ func TestManagerMultiLanePoolAndTailDrop(t *testing.T) {
 	}
 }
 
+func TestManagerMaintenancePrunesIdleZombieChannels(t *testing.T) {
+	psk, _ := crypto.GeneratePSK()
+	netKeys := crypto.DeriveNetworkKeys(psk, "192.168.38.0/24")
+	destAddr, closeDest := startFakeRealSite(t, "PRUNE_FALLBACK")
+	defer closeDest()
+
+	srvMgr, err := NewManager(ManagerConfig{
+		ListenAddr:  "127.0.0.1:0",
+		DestAddr:    destAddr,
+		ServerName:  "fallback.example.test",
+		RealityPriv: netKeys.TLSRealityPriv,
+		RealityPub:  netKeys.TLSRealityPub,
+		ShortID:     netKeys.TLSShortID,
+		DataLanes:   1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvMgr.Close()
+
+	cliMgr, err := NewManager(ManagerConfig{
+		RealityPriv: netKeys.TLSRealityPriv,
+		RealityPub:  netKeys.TLSRealityPub,
+		ShortID:     netKeys.TLSShortID,
+		DataLanes:   1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliMgr.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	redCh, err := cliMgr.DialRedundantOutbound(ctx, srvMgr.ListenAddr(), "fallback.example.test")
+	if err != nil {
+		t.Fatalf("DialRedundantOutbound: %v", err)
+	}
+	// Wait until server registers the inbound channel.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srvMgr.Stats().ActiveChannels >= 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if srvMgr.Stats().ActiveChannels == 0 {
+		t.Fatal("expected inbound channel on server")
+	}
+
+	// Simulate > idleChannelTTL inactivity while TCP connections remain ESTAB (activeConns > 0).
+	future := time.Now().Add(idleChannelTTL + 10*time.Second)
+	cliMgr.runMaintenance(future)
+	srvMgr.runMaintenance(future)
+
+	if st := cliMgr.Stats(); st.ActiveChannels != 0 || st.ActiveConns != 0 {
+		t.Fatalf("expected idle redundant outbound channel pruned, got channels=%d conns=%d (id=%s)",
+			st.ActiveChannels, st.ActiveConns, redCh)
+	}
+	if st := srvMgr.Stats(); st.ActiveChannels != 0 || st.ActiveConns != 0 {
+		t.Fatalf("expected idle zombie inbound channel pruned, got channels=%d conns=%d",
+			st.ActiveChannels, st.ActiveConns)
+	}
+}
+
 func TestParseTLSBootstrap(t *testing.T) {
 	addr, sni, ok := ParseTLSBootstrap("tls://101.32.101.46:443?sni=swdist.apple.com")
 	if !ok || addr != "101.32.101.46:443" || sni != "swdist.apple.com" {

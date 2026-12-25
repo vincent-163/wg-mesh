@@ -51,9 +51,10 @@ type directPath struct {
 	okStreak        int
 	largeOK         bool
 	largeFailStreak int
-	unstable        bool
-	degradedAt      time.Time
-	provenLogged    bool
+	unstable         bool
+	degradedAt       time.Time
+	provenLogged     bool
+	lastRekeyAttempt time.Time
 	pendingPings     map[uint64]time.Time
 	pendingLarge     map[uint64]pendingPing
 	lossCountedPings map[uint64]struct{}

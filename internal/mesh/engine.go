@@ -145,7 +145,7 @@ func (c *Config) applyDefaults() {
 		c.LinkProbeIntv = 4 * time.Second
 	}
 	if c.PQRekeyIntv <= 0 {
-		c.PQRekeyIntv = 10 * time.Minute
+		c.PQRekeyIntv = 8 * time.Minute
 	}
 	if c.LANDiscoveryPort == 0 {
 		c.LANDiscoveryPort = discovery.DefaultLANDiscoveryPort
@@ -2618,7 +2618,16 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			// Keep existing healthy LAN session and its WGPairPSK; do not downgrade to WAN or TLS.
 			// Return nil so caller does NOT reply on the rejected session (preventing WGPairPSK split-brain).
 			delete(e.sessionsByIdx, sess.LocalIndex)
+			closeUnboundTLS := ""
+			if tlsChanID != "" {
+				if _, bound := e.tlsChanToPub[tlsChanID]; !bound {
+					closeUnboundTLS = tlsChanID
+				}
+			}
 			e.mu.Unlock()
+			if closeUnboundTLS != "" {
+				e.closeTLSChannel(closeUnboundTLS)
+			}
 			return nil
 		}
 		wasLAN := ps.directSession != nil && ps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr)
@@ -2708,9 +2717,11 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 						e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
 						ps.lastLinkSwitch = now
 						ps.linkSwitchCount++
+						enteredDirectTLS = true
+					} else if ps.activeEndpoint == "" || !isLoopbackEndpoint(ps.activeEndpoint) {
+						enteredDirectTLS = true
 					}
 					peerIP = ps.ip
-					enteredDirectTLS = true
 				}
 			} else if src != nil {
 				ps.controlEndpoint = src.String()
@@ -3034,11 +3045,14 @@ func (e *Engine) handleTransportFrameOn(fromPub crypto.Key, fromPQID crypto.Key,
 			e.mu.Unlock()
 			return
 		}
-		// Never clobber an active direct-tls session with a legacy UDP FrameDirectWG packet,
+		// Never clobber an active direct-tls session with a legacy FrameDirectWG packet (UDP or TLS),
 		// and never downgrade an active healthy LAN link whose native kernel WG is proven working.
 		now := time.Now()
-		if tlsChanID == "" && ps.directSession != nil && ps.directSession.tlsChannelID != "" {
+		if tlsChanID != "" || ps.linkMode == "direct-tls" || (ps.directSession != nil && ps.directSession.tlsChannelID != "") {
 			e.mu.Unlock()
+			if tlsChanID != "" {
+				_ = e.relays.InjectFromRelay(fromPub, frame[1:])
+			}
 			return
 		}
 		curHealthyLAN := ps.directSession != nil && ps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) &&
@@ -4511,6 +4525,10 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 				}
 				return
 			}
+			// Intentional Tail-Drop on saturated TLS/UDP data lane: never spill bulk WG packets onto the
+			// encrypted control lane via legacy FrameDirectWG (which congests control heartbeats and would
+			// wrongly mutate receiver linkMode). Upper-layer WireGuard/TCP handles packet loss natively.
+			return
 		}
 		frame := make([]byte, 1+len(wgPacket))
 		frame[0] = FrameDirectWG
@@ -4956,11 +4974,17 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// 2b. Periodic 1-RTT PQ Rekey (WireGuard-style forward secrecy + WG PresharedKey rotation)
 		// PLUS automatic WG handshake-stale PSK self-healing if control plane is alive yet kernel WG hasn't
 		// handshook for >3m30s (e.g. recovering from any asymmetric PSK mismatch).
+		// Also rekey healthy standby directPaths in-place BEFORE their 15m DefaultSessionMaxLifetime so
+		// standby UDP/TLS paths never expire and trigger needless channel churn!
 		rekeyIntv := e.cfg.PQRekeyIntv
 		if rekeyIntv >= 30*time.Second {
 			rekeyIntv += time.Duration(pk[0]%60) * time.Second
 		}
-		periodicRekeyDue := rekeyIntv > 0 && !ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= rekeyIntv
+		primarySessAged := ps.directSession != nil && ps.directSession.sess != nil &&
+			!ps.directSession.sess.CreatedAt.IsZero() && now.Sub(ps.directSession.sess.CreatedAt) >= rekeyIntv
+		primaryNearHardExpiry := ps.directSession != nil && ps.directSession.sess != nil &&
+			!ps.directSession.sess.CreatedAt.IsZero() && now.Sub(ps.directSession.sess.CreatedAt) >= crypto.DefaultSessionMaxLifetime-3*time.Minute
+		periodicRekeyDue := rekeyIntv > 0 && ((!ps.lastPQRekey.IsZero() && now.Sub(ps.lastPQRekey) >= rekeyIntv) || primarySessAged)
 		wsPre, hasWGStatsPre := wgStats[pk.Base64()]
 		if hasWGStatsPre && !wsPre.LatestHandshake.IsZero() && now.Sub(wsPre.LatestHandshake) <= 3*time.Minute+30*time.Second {
 			ps.staleWGResyncStreak = 0
@@ -4988,10 +5012,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 			(ps.lastPQRekeyAttempt.IsZero() || now.Sub(ps.lastPQRekeyAttempt) >= rekeyCooldown) {
 			if cached, ok := e.pqStore.GetByWGPub(pk); ok {
 				smallerPQID := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
-				// Periodic rekeys are initiated strictly by the smaller PQKeyID to avoid race storms;
+				// Periodic rekeys are initiated by the smaller PQKeyID to avoid race storms, with an
+				// emergency fallback for either side if within 3m of DefaultSessionMaxLifetime;
 				// stale-WG-handshake recovery allows the smaller PQKeyID after 3m30s and either side after 5m.
 				allowStaleHeal := wgHandshakeStale && (smallerPQID || wsPre.LatestHandshake.IsZero() || now.Sub(wsPre.LatestHandshake) > 5*time.Minute)
-				if (periodicRekeyDue && smallerPQID) || allowStaleHeal {
+				if (periodicRekeyDue && (smallerPQID || primaryNearHardExpiry)) || allowStaleHeal {
 					var rekeyAddr *net.UDPAddr
 					var rekeyTLSChan string
 					var rekeyRelay crypto.Key
@@ -5032,6 +5057,58 @@ func (e *Engine) probeAndEvaluateLinks() {
 						}
 						directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
 					}
+				}
+			}
+		}
+
+		// 2c. In-place PQ rekey for healthy standby directPaths so they refresh before DefaultSessionMaxLifetime
+		// without tearing down live TLS/UDP standby paths (WGPairPSK is preserved by installSessionWithModeOn).
+		if rekeyIntv > 0 && len(ps.directPaths) > 1 {
+			if cached, ok := e.pqStore.GetByWGPub(pk); ok {
+				smallerPQID := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
+				primaryKey2c := directPathKeyForSession(ps.directSession)
+				type standbyRekeyJob struct {
+					addr    *net.UDPAddr
+					tlsChan string
+				}
+				var standbyJobs []standbyRekeyJob
+				for _, dp := range ps.directPaths {
+					if dp == nil || dp.key == primaryKey2c || !e.isDirectPathHealthyLocked(dp, now) {
+						continue
+					}
+					if dp.session == nil || dp.session.sess == nil || dp.session.sess.CreatedAt.IsZero() {
+						continue
+					}
+					sessAge := now.Sub(dp.session.sess.CreatedAt)
+					if sessAge < rekeyIntv {
+						continue
+					}
+					nearHard := sessAge >= crypto.DefaultSessionMaxLifetime-3*time.Minute
+					if !smallerPQID && !nearHard {
+						continue
+					}
+					if !dp.lastRekeyAttempt.IsZero() && now.Sub(dp.lastRekeyAttempt) < 30*time.Second {
+						continue
+					}
+					dp.lastRekeyAttempt = now
+					standbyJobs = append(standbyJobs, standbyRekeyJob{addr: dp.remoteAddr, tlsChan: dp.tlsChannelID})
+				}
+				if len(standbyJobs) > 0 {
+					cachedCopy := cached
+					e.mu.Unlock()
+					for _, j := range standbyJobs {
+						job := j
+						e.submitHandshakeTask(func() {
+							e.initiatePQHandshakeOn(cachedCopy, job.addr, job.tlsChan, crypto.Key{})
+						})
+					}
+					e.mu.Lock()
+					ps = e.peers[pk]
+					if ps == nil {
+						e.mu.Unlock()
+						continue
+					}
+					directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4
 				}
 			}
 		}
@@ -5099,14 +5176,21 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// 3c. Equal-footing REALITY-PSK TLS attempt / failover:
 		// Dial remote TLS endpoints when current direct path is unhealthy/large-degraded (or on relay
 		// with TLS cooldown expired), or when --prefer-tls-wan is explicitly enabled.
+		// For long-offline peers (>5m since lastSeen with no direct/relayed control), throttle probes
+		// to 5m so decommissioned/powered-off nodes don't spam dial timeouts every 15-20s.
 		directIsTLSNow = ps.directSession != nil && ps.directSession.tlsChannelID != ""
 		directIsLANNow = ps.directSession != nil && !directIsTLSNow && e.isPrivateLANAddr(ps.directSession.remoteAddr)
+		peerRecentlyActive3c := directCtrlHealthy || relayedCtrlHealthy || ps.lastSeen.IsZero() || now.Sub(ps.lastSeen) <= 5*time.Minute
+		tlsFallbackIntv := flatDirectRecoveryInterval
+		if !peerRecentlyActive3c {
+			tlsFallbackIntv = 5 * time.Minute
+		}
 		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && (
 			(!directCtrlHealthy && tlsCooldownReady && (ps.directFailStreak >= 3 || directLargeDegraded || ps.directSession == nil)) ||
 				(ps.linkMode == "relay" && tlsCooldownReady) ||
 				(e.cfg.PreferTLSWAN && !directIsTLSNow) ||
 				(directIsTLSNow && !directCtrlHealthy && tlsCooldownReady))
-		if needTLSFallback && (ps.lastTLSAttempt.IsZero() || now.Sub(ps.lastTLSAttempt) >= flatDirectRecoveryInterval) {
+		if needTLSFallback && (ps.lastTLSAttempt.IsZero() || now.Sub(ps.lastTLSAttempt) >= tlsFallbackIntv) {
 			ps.lastTLSAttempt = now
 			tlsEPs := append([]string(nil), ps.tlsEndpoints...)
 			tlsSNI := ps.tlsSNI
@@ -5127,10 +5211,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 			directCtrlHealthy = ps.directSession != nil && now.Sub(ps.lastDirectPong) < 20*time.Second && ps.directFailStreak < 4 && !directLargeDegraded
 		}
 
-		// 3d. Proactive multi-path redundancy maintenance for WAN peers:
-		// Maintain parallel UDP + TLS pairs (up to 2 UDP + 2 TLS per peer) whenever peer supports TLS
-		// or the active primary path is unstable, so a fresh replacement path warms up BEFORE old unstable paths retire.
-		// Rate-limit steady-state standby dials to 60s when primary is healthy; keep fast 20s retry when primary degrades.
+		// 3d. Proactive multi-path redundancy maintenance for active WAN peers:
+		// Maintain parallel UDP + TLS pairs (up to 2 UDP + 2 TLS per peer) whenever peer is recently active
+		// and supports TLS or the active primary path is unstable, so a fresh replacement path warms up
+		// BEFORE old unstable paths retire. Skip long-offline peers (>5m) and honor transport cooldowns.
 		primaryKey3d := directPathKeyForSession(ps.directSession)
 		primaryDP3d := ps.directPaths[primaryKey3d]
 		primaryUnstable3d := primaryDP3d != nil && primaryDP3d.unstable
@@ -5138,14 +5222,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if directCtrlHealthy && !primaryUnstable3d {
 			redundantDialIntv = 60 * time.Second
 		}
-		if !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow &&
+		if !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow && peerRecentlyActive3c &&
 			(ps.lastRedundantDial.IsZero() || now.Sub(ps.lastRedundantDial) >= redundantDialIntv) {
 			udpCnt, tlsCnt := e.countDirectPathsByTransportLocked(ps)
 			primaryTLSUnstable := primaryDP3d != nil && primaryDP3d.transport == "tls" && primaryDP3d.unstable
 			primaryUDPUnstable := primaryDP3d != nil && primaryDP3d.transport == "udp" && primaryDP3d.unstable
-			needStandbyTLS := len(ps.tlsEndpoints) > 0 && tlsCnt == 0
-			needRedundantTLS := len(ps.tlsEndpoints) > 0 && tlsCnt >= 1 && tlsCnt < e.maxDirectTLSPaths && (primaryTLSUnstable || (directIsTLSNow && !directCtrlHealthy))
-			needStandbyUDP := (ps.wanEndpoint != "" || ps.controlEndpoint != "") && udpCnt < e.maxDirectUDPPaths && (udpCnt == 0 || primaryUDPUnstable || !directCtrlHealthy)
+			needStandbyTLS := len(ps.tlsEndpoints) > 0 && tlsCnt == 0 && tlsCooldownReady
+			needRedundantTLS := len(ps.tlsEndpoints) > 0 && tlsCnt >= 1 && tlsCnt < e.maxDirectTLSPaths && tlsCooldownReady && (primaryTLSUnstable || (directIsTLSNow && !directCtrlHealthy))
+			needStandbyUDP := (ps.wanEndpoint != "" || ps.controlEndpoint != "") && udpCnt < e.maxDirectUDPPaths && udpCooldownReady && (udpCnt == 0 || primaryUDPUnstable || !directCtrlHealthy)
 			if needStandbyTLS || needRedundantTLS || needStandbyUDP {
 				ps.lastRedundantDial = now
 				tlsEPs := append([]string(nil), ps.tlsEndpoints...)
@@ -5488,10 +5572,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.directSession = nil
 				}
 				// Check if another healthy direct path (UDP or redundant TLS) is already live in ps.directPaths!
-				if _, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now); promTLS || promUDP {
+				evictedTLS1, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now)
+				if promTLS || promUDP {
 					e.mu.Unlock()
 					if deadTLSChan != "" {
 						e.closeTLSChannel(deadTLSChan)
+					}
+					for _, ch := range evictedTLS1 {
+						e.closeTLSChannel(ch)
 					}
 					if localProxyEP, err := e.relays.GetOrCreate(pk); err == nil {
 						e.mu.Lock()
@@ -5503,6 +5591,18 @@ func (e *Engine) probeAndEvaluateLinks() {
 					}
 					needSync = true
 					continue
+				}
+				if len(evictedTLS1) > 0 {
+					e.mu.Unlock()
+					for _, ch := range evictedTLS1 {
+						e.closeTLSChannel(ch)
+					}
+					e.mu.Lock()
+					ps = e.peers[pk]
+					if ps == nil {
+						e.mu.Unlock()
+						continue
+					}
 				}
 				ps.directTLSFailedUntil = now.Add(directTLSBackoffDuration)
 				ps.directUDPFailedUntil = time.Time{}
@@ -5596,8 +5696,12 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.directSession = nil
 				}
 				// Promote an already-live healthy standby path (e.g. direct-tls or backup UDP) before falling back to relay!
-				if _, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now); promTLS || promUDP {
+				evictedTLS2, promTLS, promUDP := e.reconcileDirectPathsLocked(ps, now)
+				if promTLS || promUDP {
 					e.mu.Unlock()
+					for _, ch := range evictedTLS2 {
+						e.closeTLSChannel(ch)
+					}
 					if localProxyEP, err := e.relays.GetOrCreate(pk); err == nil {
 						e.mu.Lock()
 						if ps2 := e.peers[pk]; ps2 != nil {
@@ -5608,6 +5712,18 @@ func (e *Engine) probeAndEvaluateLinks() {
 					}
 					needSync = true
 					continue
+				}
+				if len(evictedTLS2) > 0 {
+					e.mu.Unlock()
+					for _, ch := range evictedTLS2 {
+						e.closeTLSChannel(ch)
+					}
+					e.mu.Lock()
+					ps = e.peers[pk]
+					if ps == nil {
+						e.mu.Unlock()
+						continue
+					}
 				}
 				tlsEPs := append([]string(nil), ps.tlsEndpoints...)
 				tlsSNI := ps.tlsSNI

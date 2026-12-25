@@ -446,6 +446,8 @@ func (e *Engine) dialTLSEndpoint(serverAddr, sni, source string) {
 			e.recordTLSEndpointBackoff(norm, tlsCertBindingBackoff, true)
 		} else if strings.Contains(errStr, "connection refused") {
 			e.recordTLSEndpointBackoff(norm, tlsConnRefusedBackoff, false)
+		} else {
+			e.recordTLSEndpointBackoff(norm, 30*time.Second, false)
 		}
 		return
 	}

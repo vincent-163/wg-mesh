@@ -25,7 +25,9 @@ const (
 	MaxHandshakeSkew = 120 * time.Second
 
 	// DefaultSessionMaxLifetime is the hard upper lifetime (REJECT_AFTER_TIME) of a PQ TransportSession.
-	DefaultSessionMaxLifetime   = 10 * time.Minute
+	// Kept well above Engine's default PQRekeyIntv (8m + 0..59s jitter) so periodic in-place rekeys
+	// always complete before a session hard-expires.
+	DefaultSessionMaxLifetime   = 15 * time.Minute
 	DefaultBootstrapMaxLifetime = 2 * time.Minute
 
 	// RejectAfterMessages caps transport nonces well below 2^64 (WireGuard-style safety margin).

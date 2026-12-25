@@ -409,3 +409,73 @@ func TestMultipathStandbyNoPSKRotationAndVerifiedPromotion(t *testing.T) {
 	}
 	eng.mu.Unlock()
 }
+
+// TestSessionRekeyLeadTimeAndFrameDirectWGTLSGuard verifies:
+//  1. DefaultSessionMaxLifetime strictly exceeds default PQRekeyIntv + 60s jitter with ample margin
+//     so periodic in-place rekeys never race against hard session expiry.
+//  2. Receiving a FrameDirectWG packet over an active direct-tls channel never mutates ps.linkMode
+//     to "direct-nat" or increments ps.linkSwitchCount.
+func TestSessionRekeyLeadTimeAndFrameDirectWGTLSGuard(t *testing.T) {
+	var cfg Config
+	cfg.applyDefaults()
+	if crypto.DefaultSessionMaxLifetime < cfg.PQRekeyIntv+3*time.Minute {
+		t.Fatalf("DefaultSessionMaxLifetime (%v) must exceed default PQRekeyIntv (%v) by >=3m",
+			crypto.DefaultSessionMaxLifetime, cfg.PQRekeyIntv)
+	}
+
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "mp-frame-guard",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	peerPub := makeTestKey(230)
+	peerPQ := makeTestKey(231)
+	tlsChan := "in:feedface12345678"
+	if _, _, err := eng.reg.Register("192.168.37.7", peerPub, "bandw", 51830, "74.211.104.103:51830", "74.211.104.103:51831", true); err != nil {
+		t.Fatal(err)
+	}
+	sess := &crypto.TransportSession{
+		RemotePub:     peerPub,
+		RemotePQKeyID: peerPQ,
+		LocalIndex:    4001,
+		IsPQFull:      true,
+		CreatedAt:     time.Now(),
+	}
+	if got := eng.installSessionWithModeOn(sess, nil, tlsChan, crypto.Key{}, false); got == nil {
+		t.Fatal("failed to install direct-tls session")
+	}
+	eng.mu.Lock()
+	ps := eng.peers[peerPub]
+	ps.ip = "192.168.37.7"
+	ps.linkMode = "direct-tls"
+	swBefore := ps.linkSwitchCount
+	eng.mu.Unlock()
+
+	// Deliver a FrameDirectWG frame arriving on the TLS channel (simulating peer fallback or old node):
+	// must NOT downgrade direct-tls -> direct-nat or bump linkSwitchCount!
+	frame := make([]byte, 1+48)
+	frame[0] = FrameDirectWG
+	frame[1] = 4 // WG Transport Data
+	eng.handleTransportFrameOn(peerPub, peerPQ, nil, tlsChan, crypto.Key{}, frame)
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if ps.linkMode != "direct-tls" {
+		t.Fatalf("FrameDirectWG on TLS channel mutated linkMode to %q (want direct-tls)", ps.linkMode)
+	}
+	if ps.linkSwitchCount != swBefore {
+		t.Fatalf("FrameDirectWG on TLS channel bumped linkSwitchCount %d -> %d", swBefore, ps.linkSwitchCount)
+	}
+}
