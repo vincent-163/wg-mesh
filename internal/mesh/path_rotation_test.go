@@ -491,9 +491,10 @@ func TestSplitBrainConvergenceAndLoopbackStallDetection(t *testing.T) {
 	if udpPath == nil {
 		t.Fatal("expected UDP path in ps.directPaths")
 	}
-	// Once replacement UDP proves continuous data + survival age, reconcileDirectPathsLocked evicts old TLS path!
+	// Once replacement UDP proves continuous data + survival age + large probe, reconcileDirectPathsLocked evicts old TLS path!
 	udpPath.createdAt = now.Add(-eng.pathMinSurvivalAge - time.Second)
 	udpPath.lastPongAt = now
+	udpPath.largeOK = true
 	udpPath.consecDataBytes = eng.pathMinProvenBytes
 	udpPath.consecDataPkts = eng.pathMinProvenPkts
 	evicted, _, _ := eng.reconcileDirectPathsLocked(eng.peers[peerPub], now)

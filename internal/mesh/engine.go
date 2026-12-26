@@ -329,6 +329,7 @@ type peerState struct {
 	activeRelayPath  []crypto.Key // ordered relay chain [R1, ..., Rk] when linkMode == "relay"
 	relayEnteredAt   time.Time
 	relayInitRx      uint64
+	relayInitTx      uint64
 	relayInitHS      time.Time
 	relayPenalties   map[crypto.Key]time.Time // dead-relay circuit breaker: relayPub -> penalty expiry
 	lastBoundRelay   crypto.Key               // relay that most recently sent encrypted MsgRelayCircuitBind for this peer
@@ -2708,19 +2709,29 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			if newIsTLS {
 				e.tlsChanToPub[tlsChanID] = sess.RemotePub
 				if ps.ip != "" {
-					wasAlreadyDirectTLS := ps.linkMode == "direct-tls" && sameTransportChan
-					ps.linkMode = "direct-tls"
-					ps.activeRelay = crypto.Key{}
-					ps.activeRelayPath = nil
-					if !wasAlreadyDirectTLS {
-						e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
-						ps.lastLinkSwitch = now
-						ps.linkSwitchCount++
-						enteredDirectTLS = true
-					} else if ps.activeEndpoint == "" || !isLoopbackEndpoint(ps.activeEndpoint) {
-						enteredDirectTLS = true
+					// If we are intentionally on a healthy relay (e.g. relay_better where relay 90ms
+					// beats direct-tls 220ms), do NOT let periodic TLS PQ-1RTT rekey/reconnect clobber
+					// linkMode back to direct-tls! probeAndEvaluateLinks("relay") owns directBeatsRelay recovery.
+					curRelayPath := ps.activeRelayPath
+					if len(curRelayPath) == 0 && !ps.activeRelay.IsZero() {
+						curRelayPath = []crypto.Key{ps.activeRelay}
 					}
-					peerIP = ps.ip
+					stayInHealthyRelay := ps.linkMode == "relay" && len(curRelayPath) > 0 && e.isRelayPathHealthyLocked(sess.RemotePub, curRelayPath, now)
+					if !stayInHealthyRelay {
+						wasAlreadyDirectTLS := ps.linkMode == "direct-tls" && sameTransportChan
+						ps.linkMode = "direct-tls"
+						ps.activeRelay = crypto.Key{}
+						ps.activeRelayPath = nil
+						if !wasAlreadyDirectTLS {
+							e.resetDataPlaneProgressLocked(ps, wsCur, hasWGCur, now)
+							ps.lastLinkSwitch = now
+							ps.linkSwitchCount++
+							enteredDirectTLS = true
+						} else if ps.activeEndpoint == "" || !isLoopbackEndpoint(ps.activeEndpoint) {
+							enteredDirectTLS = true
+						}
+						peerIP = ps.ip
+					}
 				}
 			} else if src != nil {
 				ps.controlEndpoint = src.String()
@@ -3298,6 +3309,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			ps.relayEnteredAt = nowReg
 			if wsReg, okWS := e.wgStatsCache[fromPub.Base64()]; okWS {
 				ps.relayInitRx = wsReg.RxBytes
+				ps.relayInitTx = wsReg.TxBytes
 				ps.relayInitHS = wsReg.LatestHandshake
 			}
 			if ent, okIn := e.inboundMultiHopPaths[fromPub]; okIn && nowReg.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 && ent.relays[0] == viaRelay {
@@ -3309,11 +3321,15 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			enteredRelay = true
 		} else if viaRelay.IsZero() && tlsChanID != "" && ps.directSession != nil && ps.directSession.tlsChannelID == tlsChanID &&
 			ps.linkMode != "direct-tls" {
-			// If we deliberately moved to relay (e.g. relay_better due to direct TLS loss), do NOT let
-			// a periodic MsgRegister immediately override relay back to direct-tls within cooldown!
-			if ps.linkMode != "relay" ||
-				(!e.isRelayedSessionHealthyLocked(ps, time.Now()) && ps.activeRelay.IsZero()) ||
-				((ps.lastLinkSwitch.IsZero() || time.Since(ps.lastLinkSwitch) >= 60*time.Second) && e.peerDirectLossRateLocked(ps) < lossDegradedThreshold) {
+			// Never let a periodic MsgRegister override an active healthy relay (e.g. relay_better where
+			// relay 90ms beats direct-tls 220ms); probeAndEvaluateLinks("relay") owns directBeatsRelay recovery.
+			nowRegCheck := time.Now()
+			curRelayPath := ps.activeRelayPath
+			if len(curRelayPath) == 0 && !ps.activeRelay.IsZero() {
+				curRelayPath = []crypto.Key{ps.activeRelay}
+			}
+			relayHealthy := len(curRelayPath) > 0 && e.isRelayPathHealthyLocked(fromPub, curRelayPath, nowRegCheck)
+			if ps.linkMode != "relay" || (!relayHealthy && !e.isRelayedSessionHealthyLocked(ps, nowRegCheck)) {
 				needDirectTLS = true
 			}
 		} else if viaRelay.IsZero() && tlsChanID == "" && ps.directSession != nil && ps.directSession.tlsChannelID == "" && (e.localNativeWGBlocked || ps.nativeWGUnavailable) &&
@@ -3589,6 +3605,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				if ps.controlEndpoint != "" && !sameEndpointHost(ps.controlEndpoint, cleanCtrlEP) {
 					delete(e.candidateFails, cleanCtrlEP)
 					ps.directRecoveryFails = 0
+					ps.lastDirectAttempt = time.Time{}
 				}
 				// If multiple ports on this exact IP already failed (symmetric NAT), keep current controlEndpoint
 				// instead of thrashing between observer-specific NAT ports on every 10s gossip cycle.
@@ -4959,7 +4976,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			// Keep probing warming/unproven paths with large random packets so idle standby paths
 			// also accumulate verified continuous data + prove MTU health cleanly!
 			warmingUnproven := !dp.unstable && !dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
-			needLarge := !dp.largeOK || dp.lastLargePongAt.IsZero() ||
+			needLarge := !dp.largeOK || dp.largeFailStreak > 0 || dp.lastLargePongAt.IsZero() ||
 				now.Sub(dp.lastLargePongAt) >= largeProbePeriodicInterval ||
 				(warmingUnproven && now.Sub(dp.lastLargePongAt) >= 4*time.Second)
 			var pingFrame []byte
@@ -5571,6 +5588,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						ps2.relayEnteredAt = now
 						if hasWGStats {
 							ps2.relayInitRx = ws.RxBytes
+							ps2.relayInitTx = ws.TxBytes
 							ps2.relayInitHS = ws.LatestHandshake
 						}
 						ps2.activeEndpoint = localRelayEP
@@ -5656,6 +5674,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.betterRelayPathStreak = 0
 				if hasWGStats {
 					ps.relayInitRx = ws.RxBytes
+					ps.relayInitTx = ws.TxBytes
 					ps.relayInitHS = ws.LatestHandshake
 				}
 				ps.lastLinkSwitch = now
@@ -5746,6 +5765,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.relayEnteredAt = now
 					if hasWGStats {
 						ps.relayInitRx = ws.RxBytes
+						ps.relayInitTx = ws.TxBytes
 						ps.relayInitHS = ws.LatestHandshake
 					}
 					ps.lastLinkSwitch = now
@@ -5860,6 +5880,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.relayEnteredAt = now
 					if hasWGStats {
 						ps.relayInitRx = ws.RxBytes
+						ps.relayInitTx = ws.TxBytes
 						ps.relayInitHS = ws.LatestHandshake
 					}
 					ps.lastLinkSwitch = now
@@ -5936,6 +5957,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.relayEnteredAt = now
 				if hasWGStats {
 					ps.relayInitRx = ws.RxBytes
+					ps.relayInitTx = ws.TxBytes
 					ps.relayInitHS = ws.LatestHandshake
 				}
 				ps.lastLinkSwitch = now
@@ -5978,16 +6000,22 @@ func (e *Engine) probeAndEvaluateLinks() {
 			// Dead-Relay Circuit Breaker: if kernel WireGuard handshake is stale (>3m) or never established
 			// >=25s after switching to this relay path (with zero Rx/handshake progress), penalize the relays
 			// on this path for 5 minutes and immediately fail over to an alternate healthy path!
+			// Skip long-offline/decommissioned peers with no active traffic so we never blame healthy relays
+			// or churn linkSwitchCount endlessly for dead peers (e.g. cancelled servers).
 			circuitBreakerTriggered := false
 			if !e.cfg.DryRunWG && hasWGStats && len(curPath) > 0 {
 				if ps.relayEnteredAt.IsZero() {
 					ps.relayEnteredAt = now
 					ps.relayInitRx = ws.RxBytes
+					ps.relayInitTx = ws.TxBytes
 					ps.relayInitHS = ws.LatestHandshake
 				} else if now.Sub(ps.relayEnteredAt) >= 25*time.Second {
 					wgFresh := !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) <= 3*time.Minute
 					wgProgressed := ws.RxBytes > ps.relayInitRx || (!ws.LatestHandshake.IsZero() && ws.LatestHandshake.After(ps.relayInitHS))
-					if !wgFresh && !wgProgressed {
+					peerLiveOrActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now) ||
+						e.isRelayedSessionHealthyLocked(ps, now) ||
+						(ws.TxBytes > ps.relayInitTx && ws.TxBytes-ps.relayInitTx > activeTxStallThresholdBytes)
+					if !wgFresh && !wgProgressed && peerLiveOrActive {
 						e.penalizeRelayPathLocked(ps, curPath, now)
 						altPath, altScore, _, altLoss := e.selectBestRelayPathWithLossLocked(pk, now)
 						if len(altPath) > 0 && !relayPathEqual(altPath, curPath) {
@@ -6005,11 +6033,19 @@ func (e *Engine) probeAndEvaluateLinks() {
 							// Reset timer so we don't re-penalize every tick when no alternate exists yet
 							ps.relayEnteredAt = now
 							ps.relayInitRx = ws.RxBytes
+							ps.relayInitTx = ws.TxBytes
 							ps.relayInitHS = ws.LatestHandshake
 						}
+					} else if !wgFresh && !wgProgressed {
+						// Offline peer with no active traffic: refresh baseline silently without blaming healthy relays.
+						ps.relayEnteredAt = now
+						ps.relayInitRx = ws.RxBytes
+						ps.relayInitTx = ws.TxBytes
+						ps.relayInitHS = ws.LatestHandshake
 					} else if wgFresh {
 						// Healthy WG data plane keeps baseline fresh for future stall detection
 						ps.relayInitRx = ws.RxBytes
+						ps.relayInitTx = ws.TxBytes
 						ps.relayInitHS = ws.LatestHandshake
 					}
 				}
@@ -6101,6 +6137,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.relayEnteredAt = now
 				if hasWGStats {
 					ps.relayInitRx = ws.RxBytes
+					ps.relayInitTx = ws.TxBytes
 					ps.relayInitHS = ws.LatestHandshake
 				}
 				if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {
@@ -6141,6 +6178,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.betterRelayPathStreak = 0
 					if hasWGStats {
 						ps.relayInitRx = ws.RxBytes
+						ps.relayInitTx = ws.TxBytes
 						ps.relayInitHS = ws.LatestHandshake
 					}
 					if ps.relayedSession != nil && ps.relayedSession.viaRelay == oldRelay && oldRelay != bestRelay {

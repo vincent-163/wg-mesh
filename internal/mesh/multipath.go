@@ -118,7 +118,10 @@ func (dp *directPath) isProven(now time.Time, minBytes, minPkts uint64, minAge t
 	if dp == nil || dp.unstable {
 		return false
 	}
-	if dp.failStreak > 0 || dp.largeFailStreak >= largeProbeFailThreshold {
+	if !dp.largeOK || dp.failStreak > 0 || dp.largeFailStreak >= largeProbeFailThreshold {
+		return false
+	}
+	if dp.loss.rate() >= lossDegradedThreshold {
 		return false
 	}
 	if now.Sub(dp.createdAt) < minAge {
@@ -504,6 +507,12 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		} else if !primaryAlive && aliveFallbackBest != nil {
 			candidate = aliveFallbackBest
 		}
+		// Never promote a severely congested candidate (e.g. 4000-5000ms RTT spike) over a still-alive,
+		// large-packet-capable primary with much lower latency.
+		if candidate != nil && primaryAlive && primary.largeOK && primary.rttMs > 0 &&
+			candidate.rttMs > 2500 && candidate.rttMs > primary.rttMs*3 {
+			candidate = nil
+		}
 	} else {
 		// Even when primary is healthy, promote a proven LAN path over WAN/TLS, a proven TLS path when
 		// PreferTLSWAN=true, or a markedly cleaner proven path when primary is suffering sustained loss.
@@ -514,7 +523,10 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			candLoss := provenBest.loss.rate()
 			primEff := effectiveEdgeCostMs(primary.rttMs, primLoss)
 			candEff := effectiveEdgeCostMs(provenBest.rttMs, candLoss)
-			lossPromotion := primLoss >= lossDegradedThreshold &&
+			lossPromotion := provenBest.largeOK &&
+				candLoss < lossDegradedThreshold &&
+				(provenBest.rttMs <= 0 || provenBest.rttMs < 2000) &&
+				primLoss >= lossDegradedThreshold &&
 				candLoss+lossImprovementMinDelta < primLoss &&
 				candEff+30 < primEff &&
 				(ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 30*time.Second)
@@ -629,6 +641,23 @@ func (e *Engine) isPathBetterLocked(a, b *directPath, now time.Time) bool {
 	if aLAN != bLAN {
 		return aLAN
 	}
+	// Transport-neutral MTU/large-packet gate: a path passing 1300B random large probes
+	// always beats one failing or unverified for large packets (regardless of UDP vs TLS).
+	if a.largeOK != b.largeOK {
+		return a.largeOK
+	}
+	// Never let a severely congested path (e.g. 4000-5000ms effective cost, >=3x worse) beat a
+	// responsive path solely because it accumulated historical proven bytes long ago.
+	if a.rttMs > 0 && b.rttMs > 0 {
+		aEff := effectiveEdgeCostMs(a.rttMs, a.loss.rate())
+		bEff := effectiveEdgeCostMs(b.rttMs, b.loss.rate())
+		if aEff >= 1500 && aEff >= bEff*3 {
+			return false
+		}
+		if bEff >= 1500 && bEff >= aEff*3 {
+			return true
+		}
+	}
 	aProv := a.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
 	bProv := b.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
 	if aProv != bProv {
@@ -636,9 +665,6 @@ func (e *Engine) isPathBetterLocked(a, b *directPath, now time.Time) bool {
 	}
 	if e.cfg.PreferTLSWAN && a.transport != b.transport {
 		return a.transport == "tls"
-	}
-	if a.largeOK != b.largeOK {
-		return a.largeOK
 	}
 	if a.rttMs > 0 && b.rttMs > 0 {
 		aEff := effectiveEdgeCostMs(a.rttMs, a.loss.rate())

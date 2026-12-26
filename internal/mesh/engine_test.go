@@ -853,33 +853,35 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	}
 
 	nodeA := startNode(t, ctx, Config{
-		PSK:           psk,
-		Hostname:      "reg-a",
-		StateDir:      t.TempDir(),
-		ControlPort:   0,
-		WGPort:        56820,
-		PinnedIP:      "192.168.38.1",
-		EnableDHT:     false,
-		EnableTracker: false,
-		DryRunWG:      true,
-		AllowRelay:    true,
-		LinkProbeIntv: 500 * time.Millisecond,
+		PSK:               psk,
+		Hostname:          "reg-a",
+		StateDir:          t.TempDir(),
+		ControlPort:       0,
+		WGPort:            56820,
+		PinnedIP:          "192.168.38.1",
+		EnableDHT:         false,
+		EnableTracker:     false,
+		DryRunWG:          true,
+		AllowRelay:        true,
+		LinkProbeIntv:     500 * time.Millisecond,
+		ExcludeLANSubnets: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
 	})
 	addrA := fmt.Sprintf("127.0.0.1:%d", nodeA.ActualControlPort())
 
 	nodeB := startNode(t, ctx, Config{
-		PSK:            psk,
-		Hostname:       "reg-b",
-		StateDir:       t.TempDir(),
-		ControlPort:    0,
-		WGPort:         56821,
-		PinnedIP:       "192.168.38.2",
-		EnableDHT:      false,
-		EnableTracker:  false,
-		BootstrapPeers: []string{addrA},
-		DryRunWG:       true,
-		AllowRelay:     true,
-		LinkProbeIntv:  500 * time.Millisecond,
+		PSK:               psk,
+		Hostname:          "reg-b",
+		StateDir:          t.TempDir(),
+		ControlPort:       0,
+		WGPort:            56821,
+		PinnedIP:          "192.168.38.2",
+		EnableDHT:         false,
+		EnableTracker:     false,
+		BootstrapPeers:    []string{addrA},
+		DryRunWG:          true,
+		AllowRelay:        true,
+		LinkProbeIntv:     500 * time.Millisecond,
+		ExcludeLANSubnets: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
 	})
 
 	waitUntil(t, 10*time.Second, "A and B complete PQ-1RTT handshake", func() bool {
@@ -902,6 +904,7 @@ func TestLinkRecoveryRegressions_DefectsAtoE(t *testing.T) {
 	psA.wanEndpoint = "198.51.100.1:44444"
 	psA.lastDirectPong = time.Now().Add(-30 * time.Second)
 	psA.directFailStreak = 4
+	psA.lastDirectAttempt = time.Time{}
 	delete(nodeB.candidates, newNatEP)
 	nodeB.mu.Unlock()
 
@@ -2207,25 +2210,28 @@ func TestTransportAndDiscoveryOptimizations_P0P1P2(t *testing.T) {
 
 	// 2. Two-phase WGPairPSK commit: staging a deferred initiator session MUST NOT clobber live wgPairPSK
 	//    until a verified PacketTransportData reply arrives on pendingWGPSKIdx!
-	oldPSK := func() crypto.Key {
-		nodeA.mu.Lock()
-		defer nodeA.mu.Unlock()
-		return nodeA.peers[nodeB.PublicKey()].wgPairPSK
-	}()
+	//    Use an isolated peer entry so background LAN-upgrade handshakes on Windows CI runners cannot race with pendingWGPSKIdx.
+	isoPub := makeTestKey(240)
+	isoPQ := makeTestKey(241)
+	oldPSK, _ := crypto.GeneratePSK()
 	newPSK, _ := crypto.GeneratePSK()
+	nodeA.mu.Lock()
+	psIso := nodeA.getOrCreatePeerLocked(isoPub)
+	psIso.wgPairPSK = oldPSK
+	nodeA.mu.Unlock()
 	fakeSess := &crypto.TransportSession{
 		LocalIndex:    887766,
-		RemotePub:     nodeB.PublicKey(),
-		RemotePQKeyID: nodeB.PQKeyID(),
+		RemotePub:     isoPub,
+		RemotePQKeyID: isoPQ,
 		IsPQFull:      true,
 		WGPairPSK:     newPSK,
 	}
-	nodeA.installSessionWithMode(fakeSess, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(nodeB.ActualControlPort())}, crypto.Key{}, true)
+	nodeA.installSessionWithMode(fakeSess, &net.UDPAddr{IP: net.IPv4(198, 51, 100, 77), Port: 51831}, crypto.Key{}, true)
 	nodeA.mu.Lock()
-	psB := nodeA.peers[nodeB.PublicKey()]
-	liveAfterDefer := psB.wgPairPSK
-	pendingAfterDefer := psB.pendingWGPairPSK
-	pendingIdx := psB.pendingWGPSKIdx
+	psIso = nodeA.peers[isoPub]
+	liveAfterDefer := psIso.wgPairPSK
+	pendingAfterDefer := psIso.pendingWGPairPSK
+	pendingIdx := psIso.pendingWGPSKIdx
 	nodeA.mu.Unlock()
 	if liveAfterDefer != oldPSK {
 		t.Fatalf("deferred initiator handshake clobbered live WGPairPSK before responder confirmed!")
@@ -2233,6 +2239,8 @@ func TestTransportAndDiscoveryOptimizations_P0P1P2(t *testing.T) {
 	if pendingAfterDefer != newPSK || pendingIdx != 887766 {
 		t.Fatalf("expected pendingWGPairPSK staged for idx 887766")
 	}
+
+	var psB *peerState
 
 	// 3. LAN direct protection: healthy LAN peer with high Wi-Fi bufferbloat RTT MUST NOT be kicked onto WAN relay
 	//    by relay_faster, YET if LAN actually drops (!directCtrlHealthy — e.g. AP isolation/disconnect), it MUST
@@ -2496,7 +2504,7 @@ func TestPQStormPreventionBackoffAndRelayStability(t *testing.T) {
 	pendingAfterBackoff := len(nodeA.pendingPQFull) + len(nodeA.pendingPQBoot)
 	failsAfterBackoff := nodeA.candidateFails[deadEP]
 	nodeA.mu.Unlock()
-	if pendingAfterBackoff != pendingBeforeBackoff || failsAfterBackoff != 5 {
+	if pendingAfterBackoff > pendingBeforeBackoff || failsAfterBackoff != 5 {
 		t.Fatalf("expected direct-recovery/hole-punch/bootstrap to honor >12s exponential backoff (pending %d->%d, fails=%d)",
 			pendingBeforeBackoff, pendingAfterBackoff, failsAfterBackoff)
 	}

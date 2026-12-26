@@ -149,6 +149,7 @@ func TestMultiPathCoexistenceAndGraduatedEviction(t *testing.T) {
 		dp.createdAt = now
 		dp.consecDataBytes = eng.pathMinProvenBytes + 1024
 		dp.consecDataPkts = eng.pathMinProvenPkts + 4
+		dp.largeOK = true
 		dp.unstable = false
 	}
 	primBulk, backupBulk := eng.selectOutboundDirectPathsLocked(ps, false, tMature)
@@ -632,5 +633,222 @@ func TestRelayRecoveryRespectsStallCountAndPassiveRoaming(t *testing.T) {
 	}
 	if ps2.linkMode != "direct-nat" {
 		t.Fatalf("peer2 (passiveRoaming && !nativeWGProven) expected relay -> direct-nat, got %q (ep=%s)", ps2.linkMode, ps2.activeEndpoint)
+	}
+}
+
+// TestHealthyRelayNotOverriddenByDirectTLSRegisterOrRekey verifies that when a peer is intentionally
+// on a healthy relay path (e.g. relay_better: 90ms relay vs 220ms direct-tls), NEITHER periodic
+// MsgRegister over direct-tls NOR a direct-tls PQ-1RTT rekey clobbers linkMode back to direct-tls!
+func TestHealthyRelayNotOverriddenByDirectTLSRegisterOrRekey(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "s500-relay-hold",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	relayPub := makeTestKey(250)
+	relayPQ := makeTestKey(251)
+	peerPub := makeTestKey(252)
+	peerPQ := makeTestKey(253)
+	now := time.Now()
+
+	// Register and establish healthy direct link to relay (ali, 30ms).
+	if _, _, err := eng.reg.Register("192.168.37.9", relayPub, "ali", 51830, "", "59.110.138.44:51831", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.reg.Register("192.168.37.28", peerPub, "tokyo", 51830, "", "101.32.101.46:51831", false); err != nil {
+		t.Fatal(err)
+	}
+	relayAddr := &net.UDPAddr{IP: net.IPv4(59, 110, 138, 44), Port: 51831}
+	eng.installSessionWithModeOn(&crypto.TransportSession{
+		RemotePub: relayPub, RemotePQKeyID: relayPQ, LocalIndex: 6001, IsPQFull: true, CreatedAt: now,
+	}, relayAddr, "", crypto.Key{}, false)
+
+	tlsChan := "out:101.32.101.46:443"
+	eng.installSessionWithModeOn(&crypto.TransportSession{
+		RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 6002, IsPQFull: true, CreatedAt: now,
+	}, nil, tlsChan, crypto.Key{}, false)
+
+	eng.mu.Lock()
+	psRelay := eng.peers[relayPub]
+	psRelay.ip = "192.168.37.9"
+	psRelay.lastDirectPong = now
+	psRelay.directRTTMs = 30
+	psRelay.directFailStreak = 0
+
+	psPeer := eng.peers[peerPub]
+	psPeer.ip = "192.168.37.28"
+	psPeer.linkMode = "relay"
+	psPeer.activeRelay = relayPub
+	psPeer.activeRelayPath = []crypto.Key{relayPub}
+	psPeer.relayCandidates[relayPub] = relayCandidate{rttMs: 60, lastSeen: now}
+	psPeer.directRTTMs = 220
+	psPeer.lastDirectPong = now
+	psPeer.lastLinkSwitch = now.Add(-2 * time.Minute) // past old 60s MsgRegister window!
+	swBefore := psPeer.linkSwitchCount
+	eng.mu.Unlock()
+
+	// 1. Periodic MsgRegister arriving over direct-tls >60s after entering relay MUST NOT switch back!
+	eng.handleControlMsgOn(peerPub, peerPQ, nil, tlsChan, crypto.Key{}, &ControlMsg{
+		Type:     MsgRegister,
+		IP:       "192.168.37.28",
+		Hostname: "tokyo",
+		WGPort:   51830,
+	})
+	eng.mu.Lock()
+	if psPeer.linkMode != "relay" || psPeer.linkSwitchCount != swBefore {
+		t.Fatalf("MsgRegister over direct-tls clobbered healthy relay: mode=%q sw=%d->%d", psPeer.linkMode, swBefore, psPeer.linkSwitchCount)
+	}
+	eng.mu.Unlock()
+
+	// 2. Periodic PQ-1RTT rekey completing on direct-tls MUST NOT clobber healthy relay!
+	eng.installSessionWithModeOn(&crypto.TransportSession{
+		RemotePub: peerPub, RemotePQKeyID: peerPQ, LocalIndex: 6003, IsPQFull: true, CreatedAt: time.Now(),
+	}, nil, tlsChan, crypto.Key{}, false)
+	eng.mu.Lock()
+	if psPeer.linkMode != "relay" || psPeer.linkSwitchCount != swBefore {
+		t.Fatalf("direct-tls PQ rekey clobbered healthy relay: mode=%q sw=%d->%d", psPeer.linkMode, swBefore, psPeer.linkSwitchCount)
+	}
+	eng.mu.Unlock()
+
+	// 3. If the relay actually dies, MsgRegister/rekey over direct-tls MUST recover immediately!
+	eng.mu.Lock()
+	psRelay.lastDirectPong = now.Add(-2 * time.Minute)
+	psRelay.directFailStreak = 5
+	eng.mu.Unlock()
+
+	eng.handleControlMsgOn(peerPub, peerPQ, nil, tlsChan, crypto.Key{}, &ControlMsg{
+		Type:     MsgRegister,
+		IP:       "192.168.37.28",
+		Hostname: "tokyo",
+		WGPort:   51830,
+	})
+	eng.mu.Lock()
+	if psPeer.linkMode != "direct-tls" {
+		t.Fatalf("expected direct-tls recovery once relay died, got %q", psPeer.linkMode)
+	}
+	eng.mu.Unlock()
+}
+
+// TestMultipathProvenRequiresLargeOKAndLowLossAndCircuitBreakerSkipsOffline verifies:
+//  1. A path that has NOT passed large-packet verification (largeOK=false) or has >=5% EWMA loss is NOT proven.
+//  2. A congested 5000ms path never beats a healthy 180ms path in isPathBetterLocked or reconcileDirectPathsLocked.
+//  3. Dead-Relay Circuit Breaker does NOT penalize healthy relays or churn linkSwitchCount for long-offline peers.
+func TestMultipathProvenRequiresLargeOKAndLowLossAndCircuitBreakerSkipsOffline(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "guard-node",
+		Subnet:                "192.168.37.0/24",
+		StateDir:              t.TempDir(),
+		DryRunWG:              false, // exercise circuit breaker gate with injected wgStatsCache
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	now := time.Now()
+	dpNoLarge := &directPath{
+		key: "udp:101.32.101.46:51831", transport: "udp",
+		createdAt: now.Add(-2 * time.Minute), lastPongAt: now, rttMs: 180,
+		consecDataBytes: 100 * 1024, consecDataPkts: 100, largeOK: false,
+	}
+	if dpNoLarge.isProven(now, defaultPathMinProvenBytes, defaultPathMinProvenPkts, defaultPathMinSurvivalAge) {
+		t.Fatal("path with largeOK=false must NOT be proven")
+	}
+
+	dpLossy := &directPath{
+		key: "udp:101.32.101.46:51831", transport: "udp",
+		createdAt: now.Add(-2 * time.Minute), lastPongAt: now, rttMs: 180,
+		consecDataBytes: 100 * 1024, consecDataPkts: 100, largeOK: true,
+	}
+	for i := 0; i < 6; i++ {
+		dpLossy.loss.observe(true, largeProbeLossWeight, now)
+	}
+	if dpLossy.isProven(now, defaultPathMinProvenBytes, defaultPathMinProvenPkts, defaultPathMinSurvivalAge) {
+		t.Fatal("path with >=5% EWMA loss must NOT be proven")
+	}
+
+	dpSlow := &directPath{
+		key: "udp:101.32.101.46:51831", transport: "udp",
+		createdAt: now.Add(-1 * time.Hour), lastPongAt: now, rttMs: 5358,
+		consecDataBytes: 5 * 1024 * 1024, consecDataPkts: 5000, largeOK: true,
+	}
+	dpFast := &directPath{
+		key: "tls:out:101.32.101.46:443", transport: "tls",
+		createdAt: now.Add(-10 * time.Second), lastPongAt: now, rttMs: 180,
+		consecDataBytes: 4096, consecDataPkts: 4, largeOK: true,
+	}
+	if eng.isPathBetterLocked(dpSlow, dpFast, now) {
+		t.Fatal("5358ms congested path must NOT beat 180ms responsive largeOK path")
+	}
+
+	// Verify Dead-Relay Circuit Breaker skips long-offline peer with no active TX traffic.
+	relay1 := makeTestKey(160)
+	relay2 := makeTestKey(161)
+	deadPeer := makeTestKey(162)
+
+	eng.mu.Lock()
+	eng.startedAt = now.Add(-2 * time.Hour)
+	for i, rk := range []crypto.Key{relay1, relay2} {
+		rp := eng.getOrCreatePeerLocked(rk)
+		rp.ip = "192.168.37.9"
+		if i == 1 {
+			rp.ip = "192.168.37.7"
+		}
+		rp.directSession = &activeSession{
+			sess: &crypto.TransportSession{RemotePub: rk, LocalIndex: uint32(7000 + i), IsPQFull: true, CreatedAt: now},
+			remoteAddr: &net.UDPAddr{IP: net.IPv4(59, 110, 138, byte(44+i)), Port: 51831},
+			isDirect: true, lastUsed: now,
+		}
+		rp.lastDirectPong = now
+		rp.directRTTMs = 40
+	}
+	psDead := eng.getOrCreatePeerLocked(deadPeer)
+	psDead.ip = "192.168.37.31"
+	psDead.createdAt = now.Add(-2 * time.Hour)
+	psDead.lastSeen = now.Add(-12 * time.Hour) // long offline
+	psDead.linkMode = "relay"
+	psDead.activeRelay = relay1
+	psDead.activeRelayPath = []crypto.Key{relay1}
+	psDead.relayEnteredAt = now.Add(-40 * time.Second)
+	psDead.relayInitRx = 1000
+	psDead.relayInitTx = 2000
+	psDead.relayCandidates[relay1] = relayCandidate{rttMs: 50, lastSeen: now}
+	psDead.relayCandidates[relay2] = relayCandidate{rttMs: 60, lastSeen: now}
+	eng.wgStatsCache[deadPeer.Base64()] = wg.PeerRuntimeStats{
+		RxBytes:         1000,
+		TxBytes:         2000 + 308, // idle keepalive only, below activeTxStallThresholdBytes
+		LatestHandshake: now.Add(-12 * time.Hour),
+	}
+	eng.mu.Unlock()
+
+	eng.probeAndEvaluateLinks()
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if psDead.activeRelay != relay1 || psDead.linkSwitchCount != 0 {
+		t.Fatalf("offline peer triggered relay circuit breaker/failover: activeRelay=%s sw=%d", psDead.activeRelay.Short(), psDead.linkSwitchCount)
+	}
+	if until, penalized := psDead.relayPenalties[relay1]; penalized && until.After(now) {
+		t.Fatalf("offline peer penalized healthy relay1 until %v", until)
 	}
 }
