@@ -187,8 +187,13 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 
 	for _, ps := range e.peers {
 		// Clear stale old-network transport & path cooldowns so new uplink probes fresh immediately.
-		ps.directWGFailedUntil = time.Time{}
-		ps.directWGStallCount = 0
+		// Preserve proven native-:51820 NAT block counts/backoff on transient same-network signal fades
+		// (egressChanged=false) so mobile uplinks do not re-suffer 2x native-WG blackholes after every brief blip!
+		if egressChanged {
+			ps.directWGFailedUntil = time.Time{}
+			ps.directWGFailedAt = time.Time{}
+			ps.directWGStallCount = 0
+		}
 		ps.directTLSFailedUntil = time.Time{}
 		ps.directUDPFailedUntil = time.Time{}
 		ps.relayPenalties = nil

@@ -228,6 +228,30 @@ func TestNetworkSwitchClearsBackoffsClosesOutboundTLSAndResetsStallClocks(t *tes
 	if !recovered || dur < time.Minute {
 		t.Fatalf("expected uplink recovery detection after 2m outage, got recovered=%v dur=%v", recovered, dur)
 	}
+
+	// Verify transient same-network uplink-recovered (egressChanged=false) preserves proven directWGStallCount
+	// while still clearing stall timers and TLS/UDP backoffs.
+	e.mu.Lock()
+	e.lastNetworkSwitchAt = time.Time{}
+	ps.directWGStallCount = 2
+	ps.directWGFailedUntil = time.Now().Add(10 * time.Minute)
+	ps.directTLSFailedUntil = time.Now().Add(2 * time.Minute)
+	ps.directEnteredAt = time.Now().Add(-30 * time.Second)
+	e.mu.Unlock()
+
+	e.handleNetworkSwitch("uplink-recovered", false)
+
+	e.mu.Lock()
+	if ps.directWGStallCount != 2 || ps.directWGFailedUntil.IsZero() {
+		e.mu.Unlock()
+		t.Fatalf("same-network uplink-recovered must preserve directWGStallCount=2 & directWGFailedUntil, got stalls=%d until=%v",
+			ps.directWGStallCount, ps.directWGFailedUntil)
+	}
+	if !ps.directTLSFailedUntil.IsZero() || !ps.directEnteredAt.IsZero() {
+		e.mu.Unlock()
+		t.Fatalf("same-network uplink-recovered must still clear TLS backoff and stall clocks")
+	}
+	e.mu.Unlock()
 }
 
 // TestWrongPlaneTLSEndpointBackedOffAndPruned verifies that a TLS endpoint belonging to a

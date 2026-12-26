@@ -4159,7 +4159,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 						!e.hasPendingPQForPeerLocked(fromPub, nowPong) {
 						if cached, okC := e.pqStore.GetByWGPub(fromPub); okC {
 							smallerPQID := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
-							if (smallerPQID && mismatchAge >= 4*time.Second) || mismatchAge >= 12*time.Second {
+							if (smallerPQID && mismatchAge >= 4*time.Second) || mismatchAge >= 20*time.Second {
 								if ps.directSession != nil && (ps.directSession.remoteAddr != nil || ps.directSession.tlsChannelID != "") {
 									ps.lastPQRekeyAttempt = nowPong
 									pskResyncAddr = ps.directSession.remoteAddr
@@ -5417,14 +5417,17 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 
 		// When both sides are behind NAT without a verified Cone NAT :51820 mapping, native :51820 cannot be reached directly.
-		// Also, if we are already on working direct-nat with a WAN peer and native WG is NOT proven:
-		//  - passiveRoaming public side must never blindly leave direct-nat (Defect C protection);
-		//  - non-LAN peer whose native :51820 already stalled >=2 times on this network must stay on
+		// Also, when leaving any non-direct mode (direct-nat, direct-tls, or relay) for a WAN peer and native WG is NOT proven:
+		//  - passiveRoaming public side must NEVER blindly enter direct (endpoint="") without a proven native handshake
+		//    (otherwise kernel WG stays aimed at 127.0.0.1:<proxy> and blackholes for 60s!);
+		//  - non-LAN peer whose native :51820 already stalled >=2 times on this network must stay on / return to
 		//    zero-double-crypto 1-layer direct-nat (+1B) instead of blindly cutting live traffic to a blocked
-		//    :51820 every 15m (which causes 60-96s blackholes!). handleNetworkSwitch resets directWGStallCount=0.
+		//    :51820 (which caused 24-60s blackholes on relay->direct recovery). Real network switches (egressChanged=true)
+		//    reset directWGStallCount=0.
+		nonDirectMode := ps.linkMode != "" && ps.linkMode != "direct"
 		natWGUnreachable := (bothNAT && !coneNATDirectWG) ||
-			(passiveRoaming && ps.linkMode == "direct-nat" && !nativeWGProven) ||
-			(!directIsLAN && ps.linkMode == "direct-nat" && !nativeWGProven && ps.directWGStallCount >= 2)
+			(passiveRoaming && nonDirectMode && !nativeWGProven) ||
+			(!directIsLAN && nonDirectMode && !nativeWGProven && ps.directWGStallCount >= 2)
 
 		// 3b. LAN-first periodic probe: if peer advertises LAN endpoints and we are NOT currently
 		// on a LAN direct session (e.g. currently on WAN direct or relay), probe LAN asynchronously.
@@ -5603,31 +5606,32 @@ func (e *Engine) probeAndEvaluateLinks() {
 			// 1. If the active direct session is already a healthy, large-packet-verified UDP session
 			//    (e.g. rotated after TLS degraded, or upgraded to LAN), switch linkMode cleanly to UDP.
 			if directCtrlHealthy && !directIsTLS && !e.cfg.PreferTLSWAN && ps.directLargeOK && ps.directOKStreak >= 2 && cooldownPassed {
-				if !directWGBlocked {
-					directEP := e.computeDirectWGEndpointLocked(ps)
-					if directEP != "" || passiveRoaming {
-						ps.linkMode = "direct"
-						ps.activeRelay = crypto.Key{}
-						ps.activeRelayPath = nil
-						ps.activeEndpoint = directEP
-						ps.lastLinkSwitch = now
-						ps.linkSwitchCount++
-						ps.directEnteredAt = now
-						ps.directLastProgressAt = now
-						if hasWGStats {
-							ps.directInitRx = ws.RxBytes
-							ps.directInitTx = ws.TxBytes
-							ps.directInitHS = ws.LatestHandshake
-						}
-						log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> direct UDP (endpoint=%s, rtt=%dms)",
-							pk.Short(), ps.ip, ps.activeEndpoint, ps.directRTTMs)
-						e.mu.Unlock()
-						if directEP != "" {
-							_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), directEP)
-						}
-						needSync = true
-						continue
+				directEP := e.computeDirectWGEndpointLocked(ps)
+				if !directWGBlocked && (directEP != "" || (passiveRoaming && nativeWGProven)) {
+					ps.linkMode = "direct"
+					ps.activeRelay = crypto.Key{}
+					ps.activeRelayPath = nil
+					ps.activeEndpoint = directEP
+					if passiveRoaming && nativeWGProven {
+						ps.activeEndpoint = ws.Endpoint
 					}
+					ps.lastLinkSwitch = now
+					ps.linkSwitchCount++
+					ps.directEnteredAt = now
+					ps.directLastProgressAt = now
+					if hasWGStats {
+						ps.directInitRx = ws.RxBytes
+						ps.directInitTx = ws.TxBytes
+						ps.directInitHS = ws.LatestHandshake
+					}
+					log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> direct UDP (endpoint=%s, rtt=%dms)",
+						pk.Short(), ps.ip, ps.activeEndpoint, ps.directRTTMs)
+					e.mu.Unlock()
+					if directEP != "" {
+						_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), directEP)
+					}
+					needSync = true
+					continue
 				} else {
 					ps.linkMode = "direct-nat"
 					e.resetDataPlaneProgressLocked(ps, ws, hasWGStats, now)
@@ -6036,7 +6040,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 					}
 					continue
 				}
-				if directWGBlocked {
+				directEP := e.computeDirectWGEndpointLocked(ps)
+				if directWGBlocked || (directEP == "" && !(passiveRoaming && nativeWGProven)) {
 					// Upgrade relay -> direct-nat (P2P over NAT-punched UDP :51821, keeping same local proxy socket!)
 					e.mu.Unlock()
 					localProxyEP, err := e.relays.GetOrCreate(pk)
@@ -6061,8 +6066,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					continue
 				}
 				// Upgrade relay -> 1-layer native direct kernel WireGuard!
-				directEP := e.computeDirectWGEndpointLocked(ps)
-				if directEP != "" || passiveRoaming {
+				if directEP != "" || (passiveRoaming && nativeWGProven) {
 					ps.linkMode = "direct"
 					ps.activeRelay = crypto.Key{}
 					ps.activeRelayPath = nil

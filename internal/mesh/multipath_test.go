@@ -538,3 +538,99 @@ func TestSessionRekeyLeadTimeAndFrameDirectWGTLSGuard(t *testing.T) {
 		t.Fatalf("FrameDirectWG on TLS channel bumped linkSwitchCount %d -> %d", swBefore, ps.linkSwitchCount)
 	}
 }
+
+// TestRelayRecoveryRespectsStallCountAndPassiveRoaming verifies that recovering from relay:
+//  1. A non-LAN peer with directWGStallCount >= 2 and !nativeWGProven switches relay -> direct-nat
+//     (NOT relay -> direct :51830).
+//  2. A public server with passiveRoaming && !nativeWGProven switches relay -> direct-nat
+//     (NOT relay -> direct with an empty endpoint="").
+func TestRelayRecoveryRespectsStallCountAndPassiveRoaming(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:                   psk,
+		Hostname:              "relay-guard-node",
+		Subnet:                "192.168.37.0/24",
+		ControlPort:           51831,
+		WGPort:                51830,
+		StateDir:              t.TempDir(),
+		DryRunWG:              true,
+		AllowRelay:            true,
+		AllowPrivateDiscovery: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.relays.Close()
+
+	now := time.Now()
+	// Pretend we are a public server (observedEndpoint matches our local ControlPort 51831).
+	eng.mu.Lock()
+	eng.observedEndpoint = "62.83.234.123:51831"
+	eng.observedEndpointAt = now
+	eng.mu.Unlock()
+
+	// Case 1: NAT peer with directWGStallCount >= 2 (public server or NAT client with stalled native WG).
+	peer1 := makeTestKey(240)
+	peer1PQ := makeTestKey(241)
+	if _, _, err := eng.reg.Register("192.168.37.28", peer1, "tokyo", 51830, "101.32.101.46:51830", "101.32.101.46:51831", true); err != nil {
+		t.Fatal(err)
+	}
+	addr1 := &net.UDPAddr{IP: net.IPv4(101, 32, 101, 46), Port: 51831}
+	sess1 := &crypto.TransportSession{RemotePub: peer1, RemotePQKeyID: peer1PQ, LocalIndex: 5001, IsPQFull: true, CreatedAt: now}
+	if eng.installSessionWithModeOn(sess1, addr1, "", crypto.Key{}, false) == nil {
+		t.Fatal("install sess1")
+	}
+
+	// Case 2: Public server <-> NAT client (passiveRoaming=true, !nativeWGProven, directWGStallCount=0).
+	peer2 := makeTestKey(242)
+	peer2PQ := makeTestKey(243)
+	if _, _, err := eng.reg.Register("192.168.37.25", peer2, "k70pro", 51830, "", "101.90.164.54:45278", true); err != nil {
+		t.Fatal(err)
+	}
+	addr2 := &net.UDPAddr{IP: net.IPv4(101, 90, 164, 54), Port: 45278}
+	sess2 := &crypto.TransportSession{RemotePub: peer2, RemotePQKeyID: peer2PQ, LocalIndex: 5002, IsPQFull: true, CreatedAt: now}
+	if eng.installSessionWithModeOn(sess2, addr2, "", crypto.Key{}, false) == nil {
+		t.Fatal("install sess2")
+	}
+
+	eng.mu.Lock()
+	ps1 := eng.peers[peer1]
+	ps1.ip = "192.168.37.28"
+	ps1.wgPort = 51830
+	ps1.remoteCtrlPort = 51831
+	ps1.linkMode = "relay"
+	ps1.directWGStallCount = 2
+	ps1.directOKStreak = 5
+	ps1.directLargeOK = true
+	ps1.directRTTMs = 170
+	ps1.lastDirectPong = now
+	ps1.lastLinkSwitch = now.Add(-30 * time.Second)
+
+	ps2 := eng.peers[peer2]
+	ps2.ip = "192.168.37.25"
+	ps2.wgPort = 51830
+	ps2.remoteCtrlPort = 51831
+	ps2.peerBehindNAT = true
+	ps2.linkMode = "relay"
+	ps2.directWGStallCount = 0
+	ps2.directOKStreak = 5
+	ps2.directLargeOK = true
+	ps2.directRTTMs = 230
+	ps2.lastDirectPong = now
+	ps2.lastLinkSwitch = now.Add(-30 * time.Second)
+	eng.mu.Unlock()
+
+	eng.probeAndEvaluateLinks()
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if ps1.linkMode != "direct-nat" {
+		t.Fatalf("peer1 (directWGStallCount=2) expected relay -> direct-nat, got %q (ep=%s)", ps1.linkMode, ps1.activeEndpoint)
+	}
+	if ps2.linkMode != "direct-nat" {
+		t.Fatalf("peer2 (passiveRoaming && !nativeWGProven) expected relay -> direct-nat, got %q (ep=%s)", ps2.linkMode, ps2.activeEndpoint)
+	}
+}
