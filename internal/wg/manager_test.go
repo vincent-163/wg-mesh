@@ -33,7 +33,7 @@ func TestConfigInjectionProtectionAndEphemeralPSKNotPersisted(t *testing.T) {
 	_, validPeerPub, _ := crypto.GenerateKeyPair()
 	_, evilPeerPub, _ := crypto.GenerateKeyPair()
 
-	mgr, err := NewManager("wg-mesh0", confPath, 51820, 24, staticPSK, true)
+	mgr, err := NewManager(DefaultInterfaceName(), confPath, 51820, 24, staticPSK, true)
 	if err != nil {
 		t.Fatal(err)
 	}

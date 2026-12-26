@@ -108,7 +108,7 @@ func (c *Config) applyDefaults() {
 		c.Subnet = "192.168.38.0/24"
 	}
 	if c.Interface == "" {
-		c.Interface = "wg-mesh0"
+		c.Interface = wg.DefaultInterfaceName()
 	}
 	if c.StateDir == "" {
 		c.StateDir = defaultStateDir()
@@ -458,7 +458,8 @@ type Engine struct {
 	tlsEndpointBackoff      map[string]time.Time
 	networkSwitches         atomic.Uint64
 
-	syncCh chan struct{}
+	syncCh   chan struct{}
+	wgSyncWg sync.WaitGroup
 }
 
 func NewEngine(cfg Config) (*Engine, error) {
@@ -935,10 +936,15 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.broadcastRegisterToAllPeers()
 
 	// Start background loops: syncer, gossip, link monitor & candidate redialer
-	go e.wgSyncLoop(ctx)
+	e.wgSyncWg.Add(1)
+	go func() {
+		defer e.wgSyncWg.Done()
+		e.wgSyncLoop(ctx)
+	}()
 	go e.maintenanceLoop(ctx)
 
 	<-ctx.Done()
+	e.wgSyncWg.Wait()
 	return nil
 }
 

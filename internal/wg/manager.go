@@ -141,10 +141,14 @@ type Manager struct {
 	localIP       netip.Addr
 	wgPSK         crypto.Key
 	dryRun        bool
+	closed        bool
 	ifaceCreated  bool
 	syncedOnce    bool
-	lastAppliedIP netip.Addr
-	lastDiskConf  string
+	lastAppliedIP   netip.Addr
+	meshRoutePrefix netip.Prefix // mesh subnet route prefix (macOS)
+	meshRouteOwned  bool         // true only when wg-mesh installed the mesh route
+	meshRouteIface  string       // utun interface the owned route targets
+	lastDiskConf    string
 	lastLiveConf  string
 	appliedPeers  map[string]PeerSpec
 	execWG        func(args []string, stdin string) ([]byte, error)

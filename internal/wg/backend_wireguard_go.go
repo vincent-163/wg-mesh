@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,15 +24,32 @@ const (
 // Close shuts down the embedded wireguard-go device and destroys its TUN adapter cleanly.
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
 	dev := m.backend.dev
+	tunDev := m.backend.tunDev
+	routePfx := m.meshRoutePrefix
+	routeIface := m.meshRouteIface
+	owned := m.meshRouteOwned
 	m.backend.dev = nil
 	m.backend.tunDev = nil
 	m.ifaceCreated = false
 	m.syncedOnce = false
+	m.meshRoutePrefix = netip.Prefix{}
+	m.meshRouteIface = ""
+	m.meshRouteOwned = false
 	m.mu.Unlock()
+
+	platformMeshRouteCleanup(routePfx, routeIface, owned)
 
 	if dev != nil {
 		dev.Close()
+	}
+	if tunDev != nil {
+		_ = tunDev.Close()
 	}
 	return nil
 }
@@ -131,6 +149,9 @@ func (m *Manager) RotateListenPort() (uint16, error) {
 func (m *Manager) Sync(peers []PeerSpec) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
 
 	sort.Slice(peers, func(i, j int) bool {
 		return peers[i].AllowedIP < peers[j].AllowedIP
@@ -224,15 +245,18 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 
 	// Steady-state incremental UAPI update: never touch unchanged peers or overwrite roamed endpoints.
 	var uapi strings.Builder
+	var removePKs []string
+
 	for pk := range m.appliedPeers {
 		if _, keep := desired[pk]; !keep {
 			if pkHex, err := keyB64ToHex(pk); err == nil {
 				fmt.Fprintf(&uapi, "public_key=%s\nremove=true\n", pkHex)
+				removePKs = append(removePKs, pk)
 			}
-			delete(m.appliedPeers, pk)
 		}
 	}
 
+	updates := make(map[string]PeerSpec)
 	for _, pk := range orderedKeys {
 		spec := desired[pk]
 		prev, existed := m.appliedPeers[pk]
@@ -271,14 +295,20 @@ func (m *Manager) Sync(peers []PeerSpec) error {
 			}
 			fmt.Fprintf(&uapi, "public_key=%s\n", pkHex)
 			uapi.WriteString(peerBuf.String())
+			updates[pk] = spec
 		}
-		m.appliedPeers[pk] = spec
 	}
 
 	if uapi.Len() > 0 {
 		if err := m.backend.dev.IpcSet(uapi.String()); err != nil {
 			return fmt.Errorf("wireguard-go incremental IpcSet(%s): %w", m.iface, err)
 		}
+	}
+	for _, pk := range removePKs {
+		delete(m.appliedPeers, pk)
+	}
+	for pk, spec := range updates {
+		m.appliedPeers[pk] = spec
 	}
 	m.lastLiveConf = liveConf
 	return nil
