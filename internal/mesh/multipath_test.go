@@ -8,6 +8,7 @@ import (
 
 	"github.com/vincent-163/wg-mesh/internal/crypto"
 	tlstransport "github.com/vincent-163/wg-mesh/internal/transport/tls"
+	"github.com/vincent-163/wg-mesh/internal/wg"
 )
 
 // TestMultiPathCoexistenceAndGraduatedEviction verifies:
@@ -309,13 +310,14 @@ func TestRedundantTLSChannelsSimultaneous(t *testing.T) {
 	}
 }
 
-// TestMultipathStandbyNoPSKRotationAndVerifiedPromotion verifies three production regressions:
-//  1. Adding a redundant standby path while primary direct session is healthy MUST NOT overwrite
-//     ps.wgPairPSK or ps.pendingWGPairPSK (preventing kernel WireGuard PSK split-brain blackouts).
+// TestMultipathStandbyNoPSKRotationAndVerifiedPromotion verifies production multipath invariants:
+//  1. Adding a redundant standby path while primary direct session is healthy symmetrically stages/commits
+//     WGPairPSK (preventing asymmetric primary/standby PSK split-brain between peers) AND WGPSKTag on MsgPong
+//     atomically commits pendingWGPairPSK even across a different direct path.
 //  2. reconcileDirectPathsLocked MUST NOT promote a brand-new un-ponged (rttMs == 0) standby path
 //     over a still-alive primary; once the standby receives a real pong (rttMs > 0), promotion succeeds.
-//  3. checkDirectWGStalledLocked uses 2m backoff on the 1st stall and 15m persistent backoff on
-//     repeated stalls (>=2) on the same non-LAN peer, eliminating 2-minute direct<->direct-nat flapping.
+//  3. isPeerRecentlyActiveLocked returns false for decommissioned registry peers (lastSeen==0 after >5m uptime),
+//     and checkDirectWGStalledLocked fast-aborts newly entered native direct probation (~20s) on active blackhole.
 func TestMultipathStandbyNoPSKRotationAndVerifiedPromotion(t *testing.T) {
 	psk, err := crypto.GeneratePSK()
 	if err != nil {
@@ -360,7 +362,9 @@ func TestMultipathStandbyNoPSKRotationAndVerifiedPromotion(t *testing.T) {
 	ps.directPaths["tls:"+tlsChan1].rttMs = 140
 	eng.mu.Unlock()
 
-	// Install redundant standby UDP session carrying a DIFFERENT WGPairPSK (pskStandby).
+	// Install redundant standby UDP session as initiator (deferWGPSK=true) carrying pskStandby:
+	// primary wgPairPSK stays active until responder confirms, while pendingWGPairPSK is staged symmetrically
+	// so asymmetric primary/standby nodes stay 100% in sync!
 	udpAddr := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
 	sessStandby := &crypto.TransportSession{
 		RemotePub:     peerPub,
@@ -376,15 +380,34 @@ func TestMultipathStandbyNoPSKRotationAndVerifiedPromotion(t *testing.T) {
 	eng.mu.Lock()
 	if ps.wgPairPSK != pskPrimary {
 		eng.mu.Unlock()
-		t.Fatalf("standby handshake must NOT overwrite primary wgPairPSK")
+		t.Fatalf("deferred standby initiator handshake must keep primary wgPairPSK until confirmed")
 	}
-	if !ps.pendingWGPairPSK.IsZero() {
+	if ps.pendingWGPairPSK != pskStandby || ps.pendingWGPSKIdx != 3002 {
 		eng.mu.Unlock()
-		t.Fatalf("standby handshake must NOT stage pendingWGPairPSK over healthy primary")
+		t.Fatalf("standby initiator handshake must stage pendingWGPairPSK symmetrically")
 	}
 	if len(ps.directPaths) != 2 {
 		eng.mu.Unlock()
 		t.Fatalf("expected 2 direct paths, got %d", len(ps.directPaths))
+	}
+	eng.mu.Unlock()
+
+	// Simulate MsgPong arriving over the PRIMARY TLS path carrying responder's WGPSKTag(pskStandby):
+	// even if standby's own reply dropped, pendingWGPairPSK commits immediately across paths!
+	pongFrame, err := encodeControlFrame(&ControlMsg{
+		Type:     MsgPong,
+		PingID:   99999,
+		WGPSKTag: wgPSKTag(pskStandby),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.handleTransportFrameOn(peerPub, peerPQ, nil, tlsChan1, crypto.Key{}, pongFrame)
+
+	eng.mu.Lock()
+	if ps.wgPairPSK != pskStandby || !ps.pendingWGPairPSK.IsZero() {
+		eng.mu.Unlock()
+		t.Fatalf("expected MsgPong WGPSKTag to atomically commit pendingWGPairPSK across paths")
 	}
 
 	// 2. Mark primary unstable (but still alive!) while standby has rttMs == 0 (never ponged yet).
@@ -406,6 +429,42 @@ func TestMultipathStandbyNoPSKRotationAndVerifiedPromotion(t *testing.T) {
 	if !promUDP2 || ps.directSession != dpUDP.session {
 		eng.mu.Unlock()
 		t.Fatalf("expected verified (rttMs=145) standby UDP path to be promoted over unstable primary")
+	}
+
+	// 3. Long-offline peer loaded from persistent registry (lastSeen==0, uptime > 5m) must NOT be treated as active.
+	eng.startedAt = now.Add(-10 * time.Minute)
+	offlinePS := &peerState{pubKey: makeTestKey(224), ip: "192.168.37.31"}
+	if eng.isPeerRecentlyActiveLocked(offlinePS, false, now) {
+		eng.mu.Unlock()
+		t.Fatalf("registry peer with zero lastSeen after >5m uptime must not be treated as recently active")
+	}
+	eng.startedAt = now.Add(-1 * time.Minute)
+	if !eng.isPeerRecentlyActiveLocked(offlinePS, false, now) {
+		eng.mu.Unlock()
+		t.Fatalf("registry peer with zero lastSeen within 5m startup grace should be active")
+	}
+
+	// 4. Fast probation abort (~20s) when newly entered native direct has active outbound blackhole.
+	psProb := &peerState{
+		pubKey:               makeTestKey(225),
+		ip:                   "192.168.37.28",
+		linkMode:             "direct",
+		directEnteredAt:      now.Add(-22 * time.Second),
+		directLastProgressAt: now.Add(-22 * time.Second),
+		directActiveTxSince:  now.Add(-16 * time.Second),
+		directInitRx:         1000,
+		directInitTx:         1000,
+		directInitHS:         now.Add(-30 * time.Second),
+	}
+	wsBlackhole := wg.PeerRuntimeStats{
+		Endpoint:        "101.32.101.46:51830",
+		LatestHandshake: now.Add(-30 * time.Second),
+		RxBytes:         1000,
+		TxBytes:         1000 + activeTxStallThresholdBytes + 512,
+	}
+	if !eng.checkDirectWGStalledLocked(psProb.pubKey, psProb, wsBlackhole, true, false, true, true, now) {
+		eng.mu.Unlock()
+		t.Fatalf("expected fast probation abort on 22s active blackhole after switching into direct")
 	}
 	eng.mu.Unlock()
 }

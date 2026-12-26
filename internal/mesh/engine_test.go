@@ -451,9 +451,13 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	})
 
 	// 2. Simulate direct path failure between B and C (e.g., transient firewall/NAT drop):
-	//    mark direct pong stale + fail streak on B for C while relay A remains healthy!
+	//    mark direct pong stale + fail streak on B for C and clear active directSession so
+	//    probeAndEvaluateLinks cannot receive a 1ms loopback Pong from C mid-evaluation,
+	//    while relay A remains healthy!
 	nodeB.mu.Lock()
 	psC := nodeB.peers[nodeC.PublicKey()]
+	savedDirectSess := psC.directSession
+	psC.directSession = nil
 	psC.directPaths = nil
 	psC.lastDirectPong = time.Now().Add(-30 * time.Second)
 	psC.directFailStreak = 4
@@ -478,6 +482,7 @@ func TestAutomaticLinkSwitchDirectToRelayAndBack(t *testing.T) {
 	// 3. Simulate direct path recovery (fresh direct PONGs & cooldown elapsed) -> verify switch back to direct!
 	nodeB.mu.Lock()
 	psC = nodeB.peers[nodeC.PublicKey()]
+	psC.directSession = savedDirectSess
 	psC.directPaths = nil
 	psC.lastDirectPong = time.Now()
 	psC.directFailStreak = 0

@@ -83,12 +83,13 @@ type ControlMsg struct {
 	Peers []GossipPeer `json:"peers,omitempty"`
 	LSAs  []NodeLSA    `json:"lsas,omitempty"`
 
-	// Ping / Pong (latency measurement + large-packet random-payload content verification)
+	// Ping / Pong (latency measurement + large-packet random-payload content verification + WGPairPSK sync check)
 	PingID        uint64 `json:"ping_id,omitempty"`
 	SentUnix      int64  `json:"sent_unix_ns,omitempty"`
 	ProbeData     string `json:"probe_data,omitempty"`      // base64 random payload for large-packet delivery verification
 	ProbeHash     string `json:"probe_hash,omitempty"`      // base64 SHA-256(request ProbeData raw bytes) echoed in MsgPong
 	ProbeRespHash string `json:"probe_resp_hash,omitempty"` // base64 SHA-256(response ProbeData raw bytes) for reverse-path check
+	WGPSKTag      string `json:"wg_psk_tag,omitempty"`      // 8-byte truncated SHA-256 tag of committed WGPairPSK for 4s split-brain self-heal
 
 	// HolePunch coordination via relay (strict 1-hop: requester sets HolePunchRelayReq=true;
 	// relay forwards with HolePunchForwarded=true & HolePunchRelayReq=false to guarantee loop freedom!)

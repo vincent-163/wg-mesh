@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,6 +244,7 @@ type peerState struct {
 	pqHandshakeCount   int
 	lastPQRekey        time.Time
 	lastPQRekeyAttempt time.Time
+	pskMismatchSince   time.Time
 	ip                  string
 	hostname            string
 	rawWGCap            bool
@@ -2645,16 +2648,12 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			curPrimaryKey := directPathKeyForSession(ps.directSession)
 			newPathKey := directPathKey(src, tlsChanID)
 			if curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
-				// NEVER rotate WGPairPSK on a standby path handshake when the healthy primary already has a
-				// working WGPairPSK; otherwise any dropped/evicted standby commit causes a kernel WG blackout!
-				if ps.wgPairPSK.IsZero() {
-					applyPQPSK()
-				} else if sess.IsPQFull {
-					if ps.pqKeyID.IsZero() {
-						ps.pqKeyID = sess.RemotePQKeyID
-					}
-					ps.pqHandshakeCount++
-				}
+				// Always apply PQ WGPairPSK symmetrically on both primary and standby handshakes!
+				// In multi-path mode, Node A's primary (e.g. TLS) is often Node B's standby (UDP primary),
+				// so skipping applyPQPSK on standby causes instant two-sided WGPairPSK split-brain.
+				// Two-phase commit (deferWGPSK=true on initiator + direct-path MsgRegisterAck/MsgPong +
+				// WGPSKTag fast commit/self-heal) keeps both sides atomically synchronized.
+				applyPQPSK()
 				_, evicted := e.upsertDirectPathLocked(ps, as, now)
 				closeTLSChans = append(closeTLSChans, evicted...)
 				addedRedundantStandby = true
@@ -3385,6 +3384,10 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		}
 
 		var observedPeerWGEP string
+		var ackPSKTag string
+		var directAckPkt []byte
+		var directAckAddr *net.UDPAddr
+		var directAckTLSChan string
 		e.mu.Lock()
 		if !e.isLocalBehindNATLocked() {
 			if ws, ok := e.wgStatsCache[fromPub.Base64()]; ok && e.isPublicWANEndpoint(ws.Endpoint) &&
@@ -3392,9 +3395,10 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				observedPeerWGEP = ws.Endpoint
 			}
 		}
-		e.mu.Unlock()
-
-		e.sendControlToPeer(fromPub, &ControlMsg{
+		if ps, ok := e.peers[fromPub]; ok {
+			ackPSKTag = wgPSKTag(ps.wgPairPSK)
+		}
+		ackMsg := &ControlMsg{
 			Type:                MsgRegisterAck,
 			IP:                  msg.IP,
 			OccupiedIPs:         e.reg.OccupiedIPs(),
@@ -3403,7 +3407,47 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 			RawWGCap:            true,
 			MultiHopCap:         true,
 			NativeWGUnavailable: e.localNativeWGBlocked,
-		})
+			WGPSKTag:            ackPSKTag,
+		}
+		// Reply directly on the exact incoming directPath session when available so two-phase
+		// WGPairPSK commit finishes in 1 RTT even when this path is standby on the responder!
+		if viaRelay.IsZero() && (src != nil || tlsChanID != "") {
+			if ps, ok := e.peers[fromPub]; ok {
+				var matchedSess *crypto.TransportSession
+				pathKey := directPathKey(src, tlsChanID)
+				if ps.directPaths != nil && pathKey != "" {
+					if dp := ps.directPaths[pathKey]; dp != nil && dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() {
+						matchedSess = dp.session.sess
+					}
+				}
+				if matchedSess == nil && ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+					if tlsChanID != "" {
+						if ps.directSession.tlsChannelID == tlsChanID {
+							matchedSess = ps.directSession.sess
+						}
+					} else if ps.directSession.tlsChannelID == "" {
+						matchedSess = ps.directSession.sess
+					}
+				}
+				if matchedSess != nil {
+					if frame, err := encodeControlFrame(ackMsg); err == nil {
+						directAckPkt = matchedSess.Encrypt(frame)
+						if tlsChanID != "" {
+							directAckTLSChan = tlsChanID
+						} else {
+							directAckAddr = src
+						}
+					}
+				}
+			}
+		}
+		e.mu.Unlock()
+
+		if len(directAckPkt) > 0 && (directAckAddr != nil || directAckTLSChan != "") {
+			e.sendDirectCtrl(directAckAddr, directAckTLSChan, directAckPkt)
+		} else {
+			e.sendControlToPeer(fromPub, ackMsg)
+		}
 
 	case MsgRegisterAck:
 		e.mu.Lock()
@@ -3855,50 +3899,56 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		// standby paths so standby paths can measure RTT/loss and graduate to proven, while still dropping
 		// pings on unregistered/evicted/stale cross-transport sessions (preventing split-brain keepalive!).
 		if viaRelay.IsZero() && (src != nil || tlsChanID != "") {
-			if pongFrame, err := encodeControlFrame(pongMsg); err == nil {
-				var pkt []byte
-				var replyAddr *net.UDPAddr
-				var replyTLSChan string
-				transportMismatch := false
-				e.mu.Lock()
-				if ps, ok := e.peers[fromPub]; ok {
-					var matchedSess *crypto.TransportSession
-					pathKey := directPathKey(src, tlsChanID)
-					if ps.directPaths != nil && pathKey != "" {
-						if dp := ps.directPaths[pathKey]; dp != nil && dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() {
-							matchedSess = dp.session.sess
-						}
+			var pkt []byte
+			var replyAddr *net.UDPAddr
+			var replyTLSChan string
+			transportMismatch := false
+			e.mu.Lock()
+			if ps, ok := e.peers[fromPub]; ok {
+				pongMsg.WGPSKTag = wgPSKTag(ps.wgPairPSK)
+				var matchedSess *crypto.TransportSession
+				pathKey := directPathKey(src, tlsChanID)
+				if ps.directPaths != nil && pathKey != "" {
+					if dp := ps.directPaths[pathKey]; dp != nil && dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() {
+						matchedSess = dp.session.sess
 					}
-					if matchedSess == nil && ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
-						if tlsChanID != "" {
-							if ps.directSession.tlsChannelID == tlsChanID {
-								matchedSess = ps.directSession.sess
-							}
-						} else if ps.directSession.tlsChannelID == "" {
+				}
+				if matchedSess == nil && ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() {
+					if tlsChanID != "" {
+						if ps.directSession.tlsChannelID == tlsChanID {
 							matchedSess = ps.directSession.sess
 						}
+					} else if ps.directSession.tlsChannelID == "" {
+						matchedSess = ps.directSession.sess
 					}
-					if matchedSess != nil {
+				}
+				if matchedSess != nil {
+					if pongFrame, err := encodeControlFrame(pongMsg); err == nil {
 						pkt = matchedSess.Encrypt(pongFrame)
 						if tlsChanID != "" {
 							replyTLSChan = tlsChanID
 						} else {
 							replyAddr = src
 						}
-					} else if ps.directSession != nil {
-						transportMismatch = true
 					}
-				}
-				e.mu.Unlock()
-				if transportMismatch {
-					return
-				}
-				if len(pkt) > 0 && (replyAddr != nil || replyTLSChan != "") {
-					e.sendDirectCtrl(replyAddr, replyTLSChan, pkt)
-					return
+				} else if ps.directSession != nil {
+					transportMismatch = true
 				}
 			}
+			e.mu.Unlock()
+			if transportMismatch {
+				return
+			}
+			if len(pkt) > 0 && (replyAddr != nil || replyTLSChan != "") {
+				e.sendDirectCtrl(replyAddr, replyTLSChan, pkt)
+				return
+			}
 		}
+		e.mu.Lock()
+		if ps, ok := e.peers[fromPub]; ok {
+			pongMsg.WGPSKTag = wgPSKTag(ps.wgPairPSK)
+		}
+		e.mu.Unlock()
 		e.sendControlToPeer(fromPub, pongMsg)
 
 	case MsgPong:
@@ -4078,6 +4128,60 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if ps.directLargeFailStreak < largeProbeFailThreshold {
 						ps.directOKStreak++
 					}
+				}
+			}
+			// Fast WGPairPSK split-brain self-heal via optional 8-byte tag carried in MsgPong:
+			// 1) If peer already committed our pendingWGPairPSK (e.g. standby reply dropped), commit immediately!
+			// 2) If committed WGPairPSK tags still disagree after handshake settles (>=8s), trigger one fast PQ resync
+			//    so simultaneous multi-path dial races heal in ~8-12s instead of waiting 3.5-5 minutes for WG stale!
+			if msg.WGPSKTag != "" {
+				var pskCommitSync bool
+				var pskResyncAddr *net.UDPAddr
+				var pskResyncTLS string
+				var pskResyncIP string
+				if !ps.pendingWGPairPSK.IsZero() && wgPSKTag(ps.pendingWGPairPSK) == msg.WGPSKTag {
+					if ps.wgPairPSK != ps.pendingWGPairPSK {
+						ps.wgPairPSK = ps.pendingWGPairPSK
+						pskCommitSync = true
+					}
+					ps.pendingWGPairPSK = crypto.Key{}
+					ps.pendingWGPSKIdx = 0
+					ps.pskMismatchSince = time.Time{}
+				} else if !ps.wgPairPSK.IsZero() && wgPSKTag(ps.wgPairPSK) == msg.WGPSKTag {
+					ps.pskMismatchSince = time.Time{}
+				} else if !ps.wgPairPSK.IsZero() && ps.pendingWGPairPSK.IsZero() {
+					if ps.pskMismatchSince.IsZero() {
+						ps.pskMismatchSince = nowPong
+					}
+					mismatchAge := nowPong.Sub(ps.pskMismatchSince)
+					if nowPong.Sub(ps.lastPQRekey) >= 8*time.Second &&
+						nowPong.Sub(ps.lastPQRekeyAttempt) >= 15*time.Second &&
+						!e.hasPendingPQForPeerLocked(fromPub, nowPong) {
+						if cached, okC := e.pqStore.GetByWGPub(fromPub); okC {
+							smallerPQID := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
+							if (smallerPQID && mismatchAge >= 4*time.Second) || mismatchAge >= 12*time.Second {
+								if ps.directSession != nil && (ps.directSession.remoteAddr != nil || ps.directSession.tlsChannelID != "") {
+									ps.lastPQRekeyAttempt = nowPong
+									pskResyncAddr = ps.directSession.remoteAddr
+									pskResyncTLS = ps.directSession.tlsChannelID
+									pskResyncIP = ps.ip
+									cachedCopy := cached
+									e.mu.Unlock()
+									log.Printf("[link] peer=%s (%s) WGPairPSK tag mismatch detected on MsgPong (age=%v); triggering fast PQ-1RTT resync",
+										fromPub.Short(), pskResyncIP, mismatchAge.Round(time.Second))
+									e.submitHandshakeTask(func() {
+										e.initiatePQHandshakeOn(cachedCopy, pskResyncAddr, pskResyncTLS, crypto.Key{})
+									})
+									return
+								}
+							}
+						}
+					}
+				}
+				if pskCommitSync {
+					e.mu.Unlock()
+					e.triggerWGSync()
+					return
 				}
 			}
 		}
@@ -5062,16 +5166,17 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 
 		// 2c. In-place PQ rekey for healthy standby directPaths so they refresh before DefaultSessionMaxLifetime
-		// without tearing down live TLS/UDP standby paths (WGPairPSK is preserved by installSessionWithModeOn).
-		if rekeyIntv > 0 && len(ps.directPaths) > 1 {
+		// without tearing down live TLS/UDP standby paths. Strictly serialize per peer (>=30s spacing from any
+		// primary/standby rekey and at most one standby rekey at a time) so WGPairPSK updates never race.
+		if rekeyIntv > 0 && len(ps.directPaths) > 1 &&
+			(ps.lastPQRekeyAttempt.IsZero() || now.Sub(ps.lastPQRekeyAttempt) >= 30*time.Second) &&
+			(ps.lastPQRekey.IsZero() || now.Sub(ps.lastPQRekey) >= 30*time.Second) &&
+			!e.hasPendingPQForPeerLocked(pk, now) {
 			if cached, ok := e.pqStore.GetByWGPub(pk); ok {
 				smallerPQID := bytes.Compare(e.pqID.PQKeyID[:], cached.PQKeyID[:]) < 0
 				primaryKey2c := directPathKeyForSession(ps.directSession)
-				type standbyRekeyJob struct {
-					addr    *net.UDPAddr
-					tlsChan string
-				}
-				var standbyJobs []standbyRekeyJob
+				var chosenDP *directPath
+				var chosenAge time.Duration
 				for _, dp := range ps.directPaths {
 					if dp == nil || dp.key == primaryKey2c || !e.isDirectPathHealthyLocked(dp, now) {
 						continue
@@ -5090,18 +5195,21 @@ func (e *Engine) probeAndEvaluateLinks() {
 					if !dp.lastRekeyAttempt.IsZero() && now.Sub(dp.lastRekeyAttempt) < 30*time.Second {
 						continue
 					}
-					dp.lastRekeyAttempt = now
-					standbyJobs = append(standbyJobs, standbyRekeyJob{addr: dp.remoteAddr, tlsChan: dp.tlsChannelID})
-				}
-				if len(standbyJobs) > 0 {
-					cachedCopy := cached
-					e.mu.Unlock()
-					for _, j := range standbyJobs {
-						job := j
-						e.submitHandshakeTask(func() {
-							e.initiatePQHandshakeOn(cachedCopy, job.addr, job.tlsChan, crypto.Key{})
-						})
+					if chosenDP == nil || sessAge > chosenAge {
+						chosenDP = dp
+						chosenAge = sessAge
 					}
+				}
+				if chosenDP != nil {
+					chosenDP.lastRekeyAttempt = now
+					ps.lastPQRekeyAttempt = now
+					cachedCopy := cached
+					addrCopy := chosenDP.remoteAddr
+					tlsCopy := chosenDP.tlsChannelID
+					e.mu.Unlock()
+					e.submitHandshakeTask(func() {
+						e.initiatePQHandshakeOn(cachedCopy, addrCopy, tlsCopy, crypto.Key{})
+					})
 					e.mu.Lock()
 					ps = e.peers[pk]
 					if ps == nil {
@@ -5127,7 +5235,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 
 		udpCooldownReady := !now.Before(ps.directUDPFailedUntil)
 		tlsCooldownReady := !now.Before(ps.directTLSFailedUntil)
+		peerRecentlyActive := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now)
+		peerLongOffline := !peerRecentlyActive && ((ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 30*time.Minute) || (!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 30*time.Minute))
 		recoveryIntv := flatDirectRecoveryInterval
+		if peerLongOffline {
+			recoveryIntv = 10 * time.Minute
+		} else if !peerRecentlyActive {
+			recoveryIntv = 5 * time.Minute
+		}
 		if !e.cfg.DisableDirect && (ps.linkMode == "relay" || !directCtrlHealthy) && udpCooldownReady &&
 			(ps.controlEndpoint != "" || ps.wanEndpoint != "") &&
 			(ps.lastDirectAttempt.IsZero() || now.Sub(ps.lastDirectAttempt) >= recoveryIntv) {
@@ -5139,11 +5254,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 			wanEP := ps.wanEndpoint
 			obsEP := e.observedEndpoint
 			relayToUse := bestRelay
-			peerRecentlyActive := relayedCtrlHealthy || ps.lastSeen.IsZero() || now.Sub(ps.lastSeen) <= 5*time.Minute
+			allowHolePunch := peerRecentlyActive || relayedCtrlHealthy
 			targetPKStr := pk.Base64()
 			e.mu.Unlock()
 			// Ask relay to coordinate 1-hop NAT hole punch (only for active peers; HolePunchRelayReq=true prevents loops!)
-			if peerRecentlyActive && !relayToUse.IsZero() && obsEP != "" {
+			if allowHolePunch && !relayToUse.IsZero() && obsEP != "" {
 				e.sendControlToPeer(relayToUse, &ControlMsg{
 					Type:              MsgHolePunch,
 					TargetPubKey:      targetPKStr,
@@ -5176,13 +5291,15 @@ func (e *Engine) probeAndEvaluateLinks() {
 		// 3c. Equal-footing REALITY-PSK TLS attempt / failover:
 		// Dial remote TLS endpoints when current direct path is unhealthy/large-degraded (or on relay
 		// with TLS cooldown expired), or when --prefer-tls-wan is explicitly enabled.
-		// For long-offline peers (>5m since lastSeen with no direct/relayed control), throttle probes
-		// to 5m so decommissioned/powered-off nodes don't spam dial timeouts every 15-20s.
+		// For offline peers (>5m / >30m without ever being seen), throttle probes to 5m / 10m so
+		// decommissioned/powered-off nodes loaded from persistent registry don't spam dial timeouts.
 		directIsTLSNow = ps.directSession != nil && ps.directSession.tlsChannelID != ""
 		directIsLANNow = ps.directSession != nil && !directIsTLSNow && e.isPrivateLANAddr(ps.directSession.remoteAddr)
-		peerRecentlyActive3c := directCtrlHealthy || relayedCtrlHealthy || ps.lastSeen.IsZero() || now.Sub(ps.lastSeen) <= 5*time.Minute
+		peerRecentlyActive3c := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now)
 		tlsFallbackIntv := flatDirectRecoveryInterval
-		if !peerRecentlyActive3c {
+		if peerLongOffline {
+			tlsFallbackIntv = 10 * time.Minute
+		} else if !peerRecentlyActive3c {
 			tlsFallbackIntv = 5 * time.Minute
 		}
 		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && (
@@ -5300,9 +5417,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 		}
 
 		// When both sides are behind NAT without a verified Cone NAT :51820 mapping, native :51820 cannot be reached directly.
-		// Also, if we are already on working direct-nat with a WAN NAT peer and native WG is NOT proven, do NOT blindly
-		// switch out of direct-nat to an unreachable :51820 (Defect C protection).
-		natWGUnreachable := (bothNAT && !coneNATDirectWG) || (passiveRoaming && ps.linkMode == "direct-nat" && !nativeWGProven)
+		// Also, if we are already on working direct-nat with a WAN peer and native WG is NOT proven:
+		//  - passiveRoaming public side must never blindly leave direct-nat (Defect C protection);
+		//  - non-LAN peer whose native :51820 already stalled >=2 times on this network must stay on
+		//    zero-double-crypto 1-layer direct-nat (+1B) instead of blindly cutting live traffic to a blocked
+		//    :51820 every 15m (which causes 60-96s blackholes!). handleNetworkSwitch resets directWGStallCount=0.
+		natWGUnreachable := (bothNAT && !coneNATDirectWG) ||
+			(passiveRoaming && ps.linkMode == "direct-nat" && !nativeWGProven) ||
+			(!directIsLAN && ps.linkMode == "direct-nat" && !nativeWGProven && ps.directWGStallCount >= 2)
 
 		// 3b. LAN-first periodic probe: if peer advertises LAN endpoints and we are NOT currently
 		// on a LAN direct session (e.g. currently on WAN direct or relay), probe LAN asynchronously.
@@ -7052,16 +7174,24 @@ func (e *Engine) checkDirectWGStalledLocked(
 	} else {
 		ps.directActiveTxSince = time.Time{}
 	}
-	if now.Sub(ps.directEnteredAt) < 60*time.Second {
+	// Fast probation abort: if we JUST switched into native "direct" and zero native RX/HS progress has
+	// occurred yet while active outbound traffic (>1536B) is blackholed for >=15s (after >=20s in direct),
+	// abort promptly (~20s instead of 60-96s) back to direct-nat so user traffic is not blackholed!
+	probationActiveStall := nativeEP &&
+		now.Sub(ps.directEnteredAt) >= 20*time.Second &&
+		ps.directLastProgressAt.Equal(ps.directEnteredAt) &&
+		!ps.directActiveTxSince.IsZero() &&
+		now.Sub(ps.directActiveTxSince) >= 15*time.Second
+	if !probationActiveStall && now.Sub(ps.directEnteredAt) < 60*time.Second {
 		return false
 	}
-	if !nativeEP && !ps.directLoopbackSince.IsZero() && now.Sub(ps.directLoopbackSince) < directLoopbackGrace && now.Sub(ps.directLastProgressAt) < 75*time.Second {
+	if !probationActiveStall && !nativeEP && !ps.directLoopbackSince.IsZero() && now.Sub(ps.directLoopbackSince) < directLoopbackGrace && now.Sub(ps.directLastProgressAt) < 75*time.Second {
 		return false
 	}
 	recentProgress := nativeEP && now.Sub(ps.directLastProgressAt) < 75*time.Second
-	activeTxStall := nativeEP && !ps.directActiveTxSince.IsZero() && now.Sub(ps.directActiveTxSince) >= activeTxStallConfirmDuration
+	activeTxStall := probationActiveStall || (nativeEP && !ps.directActiveTxSince.IsZero() && now.Sub(ps.directActiveTxSince) >= activeTxStallConfirmDuration)
 	recentNativeHS := nativeEP && !ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < nativeDirectWGStaleHS
-	wgAlive := nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
+	wgAlive := !probationActiveStall && nativeEP && (recentProgress || (recentNativeHS && !activeTxStall))
 	if !wgAlive && (directCtrlHealthy || hasRelay) {
 		ps.directWGStallCount++
 		backoff := directWGBackoffDuration
@@ -7078,6 +7208,47 @@ func (e *Engine) checkDirectWGStalledLocked(
 		log.Printf("[link] peer=%s (%s) native direct WG UDP stalled (wg_ep=%s, last_hs=%v, idle=%v, stalls=%d); backing off native WG for %v",
 			pk.Short(), ps.ip, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur, ps.directWGStallCount, backoff)
 		return true
+	}
+	return false
+}
+
+// wgPSKTag computes a non-reversible 8-byte (16-hex) domain-separated SHA-256 fingerprint
+// of a peer's committed WireGuard PresharedKey for fast two-sided split-brain detection.
+func wgPSKTag(psk crypto.Key) string {
+	if psk.IsZero() {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte("wg-mesh-wgpsk-tag-v1"))
+	h.Write(psk[:])
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:8])
+}
+
+// isPeerRecentlyActiveLocked reports whether peer ps has had direct control or recent authenticated
+// traffic within 5m. Peers loaded from persistent registry with zero lastSeen are only considered
+// active during the first 5m after node startup (preventing eternal dial spam against decommissioned nodes).
+func (e *Engine) isPeerRecentlyActiveLocked(ps *peerState, directCtrlHealthy bool, now time.Time) bool {
+	if ps == nil {
+		return false
+	}
+	if directCtrlHealthy {
+		return true
+	}
+	if !ps.lastSeen.IsZero() {
+		return now.Sub(ps.lastSeen) <= 5*time.Minute
+	}
+	if e.startedAt.IsZero() {
+		return true
+	}
+	return now.Sub(e.startedAt) <= 5*time.Minute
+}
+
+func (e *Engine) hasPendingPQForPeerLocked(pk crypto.Key, now time.Time) bool {
+	for _, pf := range e.pendingPQFull {
+		if pf != nil && pf.targetPub == pk && now.Sub(pf.createdAt) < 15*time.Second {
+			return true
+		}
 	}
 	return false
 }
