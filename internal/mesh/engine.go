@@ -1454,8 +1454,24 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 		}
 		// Equal protection for healthy direct-tls WAN sessions: do not repeatedly dial WAN UDP
 		// from tracker/DHT/bootstrap/gossip while direct-tls is healthy and passing large-packet checks.
+		// However, explicit multipath-standby / direct-recovery dials MUST be allowed whenever no alive
+		// UDP path exists for norm, so unstable WAN peers keep BOTH direct UDP and TLS connected (non-exclusive).
 		if ps.directSession.tlsChannelID != "" {
 			if !dialIsLAN && (norm == ps.wanEndpoint || norm == ps.controlEndpoint) {
+				if source == "multipath-standby" || source == "direct-recovery" || source == "direct-recovery-wan" {
+					hasAliveUDP := false
+					for _, dp := range ps.directPaths {
+						if dp != nil && dp.transport == "udp" && dp.remoteAddr != nil && dp.remoteAddr.String() == norm && e.isDirectPathAliveLocked(dp, now) {
+							hasAliveUDP = true
+							break
+						}
+					}
+					if hasAliveUDP {
+						e.mu.Unlock()
+						return
+					}
+					continue
+				}
 				e.mu.Unlock()
 				return
 			}
@@ -2755,12 +2771,13 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 				curTLSAlive = m.HasActiveChannel(ps.directSession.tlsChannelID)
 			}
 		}
+		curWGHealthy := e.isDirectWGDataPlaneHealthyLocked(sess.RemotePub, ps, now)
 		curHealthyDirect := ps.directSession != nil &&
 			curTLSAlive &&
 			now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) &&
 			ps.directFailStreak < 2 &&
 			ps.directLargeFailStreak < largeProbeFailThreshold &&
-			e.isDirectWGDataPlaneHealthyLocked(sess.RemotePub, ps, now)
+			curWGHealthy
 		if !newIsTLS && src != nil && !newIsLAN {
 			ps.wanEndpoint = src.String()
 		}
@@ -2817,7 +2834,9 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			oldPrimaryKey := directPathKeyForSession(ps.directSession)
 			if !sameTransportChan && oldPrimaryKey != "" {
 				if oldDP := ps.directPaths[oldPrimaryKey]; oldDP != nil && !curHealthyDirect {
-					oldDP.dataPlaneStalled = true
+					if !curWGHealthy {
+						oldDP.dataPlaneStalled = true
+					}
 					oldDP.markUnstable(now)
 					e.recordTransportInstabilityLocked(ps, oldDP.transport, now)
 				}
@@ -5471,9 +5490,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 			}
 		}
 
-		// 2c. In-place PQ rekey for healthy standby directPaths so they refresh before DefaultSessionMaxLifetime
-		// without tearing down live TLS/UDP standby paths. Strictly serialize per peer (>=30s spacing from any
-		// primary/standby rekey and at most one standby rekey at a time) so WGPairPSK updates never race.
+		// 2c. In-place PQ rekey for alive standby directPaths (including unstable-but-alive dual-path
+		// UDP/TLS standbys) so they refresh before DefaultSessionMaxLifetime without expiring and tearing down.
+		// Strictly serialize per peer (>=30s spacing from any primary/standby rekey and at most one standby rekey
+		// at a time) so WGPairPSK updates never race.
 		if !e.cfg.PowerSave && !ps.peerPowerSave && rekeyIntv > 0 && len(ps.directPaths) > 1 &&
 			(ps.lastPQRekeyAttempt.IsZero() || now.Sub(ps.lastPQRekeyAttempt) >= 30*time.Second) &&
 			(ps.lastPQRekey.IsZero() || now.Sub(ps.lastPQRekey) >= 30*time.Second) &&
@@ -5484,7 +5504,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				var chosenDP *directPath
 				var chosenAge time.Duration
 				for _, dp := range ps.directPaths {
-					if dp == nil || dp.key == primaryKey2c || !e.isDirectPathHealthyLocked(dp, now) {
+					if dp == nil || dp.key == primaryKey2c || !e.isDirectPathAliveLocked(dp, now) {
 						continue
 					}
 					if dp.session == nil || dp.session.sess == nil || dp.session.sess.CreatedAt.IsZero() {
@@ -7910,10 +7930,11 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 	if recentHS && !activeTxStall {
 		return false
 	}
-	if !activeTxStall && ws.TxBytes < ps.dataPlaneInitTx+256 {
+	if !activeTxStall && ws.TxBytes <= ps.dataPlaneInitTx+activeTxStallThresholdBytes {
 		directCtrlAlive := ps.directSession != nil && !ps.lastDirectPong.IsZero() && now.Sub(ps.lastDirectPong) <= 30*time.Second
 		if !e.isPeerRecentlyActiveLocked(ps, directCtrlAlive, now) {
-			// Peer has been offline (>5m since lastSeen) with no active outbound traffic:
+			// Peer has been offline (>5m since lastSeen) with no real user traffic (>1536B;
+			// kernel WG 148B handshake retries alone add ~740-1332B every 48s):
 			// silently refresh baseline instead of looping 48s stall/TLS-recovery forever.
 			e.resetDataPlaneProgressLocked(ps, ws, hasWGStats, now)
 			return false

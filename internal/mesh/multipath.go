@@ -758,20 +758,35 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 
 	// Eviction pass:
 	// - Evict completely dead/expired paths (closed TLS TCP sockets or expired sessions) to prevent leaks.
+	//   For a non-expired UDP path experiencing a brief 16s burst loss (failStreak>=4 while lastPong < 45s),
+	//   hold eviction briefly so transient WAN bursts recover in-place without PQ re-handshake churn
+	//   (isDirectPathAliveLocked already excludes it from packet scheduling during the burst).
 	// - Evict an unstable SAME-transport path once a replacement of the SAME transport proves itself.
 	// - Evict a data-plane-stalled (half-open/blackholed) path once any replacement proves itself.
 	// - NEVER evict a LIVE cross-transport path (UDP vs TLS) merely because the other transport graduated:
 	//   direct UDP and TLS coexist non-exclusively and share packets by real-time RTT & loss!
-	var toEvict []*directPath
+	type evictCandidate struct {
+		dp     *directPath
+		reason string
+	}
+	var toEvict []evictCandidate
 	for _, dp := range ps.directPaths {
 		if dp == nil || dp.key == primaryKey {
 			continue
 		}
 		alive := e.isDirectPathAliveLocked(dp, now)
 		if !alive && now.Sub(dp.createdAt) >= 15*time.Second {
-			// Socket/session is already dead.
+			// Hold eviction for a non-expired UDP standby path during brief (<45s) burst loss so
+			// probeLoop can recover it in-place when packets resume.
+			udpBurstGrace := dp.transport == "udp" &&
+				dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() &&
+				!dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) < 45*time.Second
+			if udpBurstGrace {
+				continue
+			}
+			// Socket/session is dead or persistently unreachable.
 			if provenBest != nil || (dp.degradedAt.IsZero() || now.Sub(dp.degradedAt) >= 20*time.Second) {
-				toEvict = append(toEvict, dp)
+				toEvict = append(toEvict, evictCandidate{dp: dp, reason: "dead_or_expired"})
 			}
 			continue
 		}
@@ -781,26 +796,23 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 				sameTransportProven = provenTLSBest
 			}
 			if sameTransportProven != nil && sameTransportProven != dp {
-				toEvict = append(toEvict, dp)
+				toEvict = append(toEvict, evictCandidate{dp: dp, reason: "replaced_by_proven:" + sameTransportProven.key})
 				continue
 			}
 			if dp.dataPlaneStalled && provenBest != nil && provenBest != dp {
-				toEvict = append(toEvict, dp)
+				toEvict = append(toEvict, evictCandidate{dp: dp, reason: "data_plane_stalled_replaced:" + provenBest.key})
 				continue
 			}
 			if !dualDirectActive && !dp.degradedAt.IsZero() && now.Sub(dp.degradedAt) >= e.unstablePathMaxRetain {
-				toEvict = append(toEvict, dp)
+				toEvict = append(toEvict, evictCandidate{dp: dp, reason: "unstable_timeout"})
 			}
 		}
 	}
 
-	for _, victim := range toEvict {
-		reason := "dead_or_expired"
-		if provenBest != nil && provenBest != victim {
-			reason = "replaced_by_proven:" + provenBest.key
-		}
+	for _, vc := range toEvict {
+		victim := vc.dp
 		log.Printf("[multipath] peer=%s (%s) EVICT unstable %s path %s (reason=%s, proven_bytes=%d, proven_pkts=%d)",
-			ps.pubKey.Short(), ps.ip, victim.transport, victim.key, reason,
+			ps.pubKey.Short(), ps.ip, victim.transport, victim.key, vc.reason,
 			func() uint64 {
 				if provenBest != nil {
 					return provenBest.consecDataBytes

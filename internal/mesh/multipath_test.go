@@ -1932,3 +1932,149 @@ func TestDualDirectNonExclusiveAndPerPacketRTTLossScheduling(t *testing.T) {
 			ev2, len(ps.directPaths), ps.directSession)
 	}
 }
+
+// TestDualDirectStandbyUDPRedialAndBurstGrace verifies the 4 fixes from obs1-483583a:
+//  1. installSessionWithModeOn switching from an unhealthy-probe (but WG-healthy) UDP path to TLS
+//     does NOT stamp dataPlaneStalled=true on the UDP path, so UDP is NOT evicted when TLS graduates.
+//  2. Non-expired UDP standby path survives a brief 16s burst loss (failStreak=4, lastPong=20s ago)
+//     without eviction, and evicts cleanly once lastPong >= 45s.
+//  3. dialCandidateAddress allows source="multipath-standby" to re-dial UDP even when direct-tls is healthy
+//     (while still blocking noisy external discovery like "gossip"/"tracker:..." when direct-tls is healthy).
+//  4. checkLoopbackDataPlaneStalledLocked does not spam stall for offline peers whose kernel WG only
+//     retries 148B handshakes (~1332B < 1536B activeTxStall threshold).
+func TestDualDirectStandbyUDPRedialAndBurstGrace(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:      psk,
+		Hostname: "dual-direct-redial",
+		Subnet:   "192.168.37.0/24",
+		StateDir: t.TempDir(),
+		DryRunWG: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	peerPK := crypto.Key{0x91, 0x92, 0x93}
+	peerPQ := crypto.Key{0xA1, 0xA2, 0xA3}
+	wanUDP := &net.UDPAddr{IP: net.ParseIP("74.211.104.103"), Port: 51831}
+	tlsChan := "out:74.211.104.103:443"
+
+	// 1. Start on UDP with directFailStreak=2 (brief probe hiccup, NOT WG data-plane stalled).
+	udpRaw := &crypto.TransportSession{RemotePub: peerPK, RemotePQKeyID: peerPQ, LocalIndex: 401, IsPQFull: true, CreatedAt: now.Add(-2 * time.Minute)}
+	if got := eng.installSessionWithModeOn(udpRaw, wanUDP, "", crypto.Key{}, false); got == nil {
+		t.Fatal("failed to install initial UDP session")
+	}
+	eng.mu.Lock()
+	ps := eng.peers[peerPK]
+	ps.ip = "192.168.37.7"
+	ps.wanEndpoint = wanUDP.String()
+	ps.controlEndpoint = wanUDP.String()
+	ps.directFailStreak = 2 // triggers !curHealthyDirect while curWGHealthy remains true!
+	ps.lastDirectPong = now.Add(-5 * time.Second)
+	ps.lastSeen = now
+	eng.mu.Unlock()
+
+	// Incoming TLS takes over primary: old UDP must be retained as unstable WITHOUT dataPlaneStalled!
+	tlsRaw := &crypto.TransportSession{RemotePub: peerPK, RemotePQKeyID: peerPQ, LocalIndex: 402, IsPQFull: true, CreatedAt: now}
+	if got := eng.installSessionWithModeOn(tlsRaw, nil, tlsChan, crypto.Key{}, false); got == nil {
+		t.Fatal("failed to install TLS session")
+	}
+	eng.mu.Lock()
+	dpUDP := ps.directPaths["udp:"+wanUDP.String()]
+	dpTLS := ps.directPaths["tls:"+tlsChan]
+	if dpUDP == nil || dpTLS == nil {
+		eng.mu.Unlock()
+		t.Fatalf("expected both UDP and TLS paths in ps.directPaths, got %d", len(ps.directPaths))
+	}
+	if dpUDP.dataPlaneStalled {
+		eng.mu.Unlock()
+		t.Fatal("UDP path must NOT be marked dataPlaneStalled when WG data plane was healthy")
+	}
+	// Make TLS proven and reconcile: live UDP must NOT be evicted!
+	dpUDP.lastPongAt = now
+	dpUDP.failStreak = 0
+	dpUDP.rttMs = 135
+	dpUDP.largeOK = true
+	dpTLS.createdAt = now.Add(-2 * time.Minute)
+	dpTLS.lastPongAt = now
+	dpTLS.rttMs = 138
+	dpTLS.largeOK = true
+	dpTLS.consecDataBytes = eng.pathMinProvenBytes * 2
+	dpTLS.consecDataPkts = eng.pathMinProvenPkts * 2
+	eng.reconcileDirectPathsLocked(ps, now)
+	if ps.directPaths["udp:"+wanUDP.String()] == nil {
+		eng.mu.Unlock()
+		t.Fatal("live UDP path must NOT be evicted when TLS graduates to PROVEN")
+	}
+
+	// 2. Brief 16s burst loss (failStreak=4, lastPong=20s ago): excluded from scheduling, NOT yet evicted.
+	dpUDP.createdAt = now.Add(-2 * time.Minute)
+	dpUDP.failStreak = 4
+	dpUDP.lastPongAt = now.Add(-20 * time.Second)
+	eng.reconcileDirectPathsLocked(ps, now)
+	if ps.directPaths["udp:"+wanUDP.String()] == nil {
+		eng.mu.Unlock()
+		t.Fatal("non-expired UDP path should be retained during <45s burst grace window")
+	}
+	// Once silent >= 45s, evict cleanly as dead_or_expired.
+	dpUDP.lastPongAt = now.Add(-50 * time.Second)
+	eng.reconcileDirectPathsLocked(ps, now)
+	if ps.directPaths["udp:"+wanUDP.String()] != nil {
+		eng.mu.Unlock()
+		t.Fatal("UDP path silent >=45s should be evicted cleanly")
+	}
+
+	// 3. dialCandidateAddress: external "gossip" is blocked while direct-tls is healthy,
+	//    but "multipath-standby" MUST proceed to re-dial UDP when udpCnt == 0!
+	ps.lastDirectPong = now
+	ps.directFailStreak = 0
+	ps.directLargeFailStreak = 0
+	delete(eng.candidates, wanUDP.String())
+	delete(eng.candidateFails, wanUDP.String())
+	eng.mu.Unlock()
+
+	eng.dialCandidateAddress(wanUDP.String(), "gossip")
+	eng.mu.Lock()
+	if _, dialed := eng.candidates[wanUDP.String()]; dialed {
+		eng.mu.Unlock()
+		t.Fatal("external gossip dial should still be suppressed while direct-tls is healthy")
+	}
+	eng.mu.Unlock()
+
+	eng.dialCandidateAddress(wanUDP.String(), "multipath-standby")
+	eng.mu.Lock()
+	if _, dialed := eng.candidates[wanUDP.String()]; !dialed {
+		eng.mu.Unlock()
+		t.Fatal("multipath-standby MUST be allowed to re-dial UDP while direct-tls is healthy and udpCnt==0")
+	}
+
+	// 4. Offline peer with 1332B of WG handshake retries (<1536B activeTxStall) must NOT spam stall!
+	eng.cfg.DryRunWG = false
+	offPK := crypto.Key{0x99, 0x98, 0x97}
+	offPS := &peerState{
+		pubKey:                  offPK,
+		ip:                      "192.168.37.30",
+		linkMode:                "direct-nat",
+		lastSeen:                now.Add(-10 * time.Minute),
+		dataPlaneEnteredAt:      now.Add(-5 * time.Minute),
+		dataPlaneLastProgressAt: now.Add(-50 * time.Second),
+		dataPlaneInitRx:         1000,
+		dataPlaneInitTx:         2000,
+		dataPlaneInitHS:         now.Add(-5 * time.Minute),
+	}
+	eng.peers[offPK] = offPS
+	wsRetry := wg.PeerRuntimeStats{
+		RxBytes:         1000,
+		TxBytes:         2000 + 1332, // 9x 148B WG handshake retries, below 1536B activeTxStall
+		LatestHandshake: now.Add(-5 * time.Minute),
+	}
+	if eng.checkLoopbackDataPlaneStalledLocked(offPK, offPS, wsRetry, true, now) {
+		eng.mu.Unlock()
+		t.Fatal("offline peer with only 1332B WG handshake retries must not trigger stall spam")
+	}
+	eng.mu.Unlock()
+}
