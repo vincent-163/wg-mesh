@@ -23,11 +23,12 @@ const (
 	framePoolBindTag byte = 0xFE
 	framePoolBindLen      = 1 + 8 + 1 + 1
 
-	DefaultDataLanes      = 2
-	ctrlQueueCap          = 320
-	dataHiQueueCap        = 64
-	dataLoQueueCap        = 128
-	dataMaxQueueAge       = 450 * time.Millisecond
+	DefaultDataLanes           = 2
+	ctrlQueueCap               = 320
+	dataHiQueueCap             = 64
+	dataLoQueueCap             = 256
+	smallInteractiveWGMaxBytes = 160
+	dataMaxQueueAge            = 450 * time.Millisecond
 	defaultRotateAgeMin   = 20 * time.Minute
 	defaultRotateAgeMax   = 30 * time.Minute
 	defaultRotateBytesMin = 256 * 1024 * 1024 // 256 MiB
@@ -675,6 +676,7 @@ func (m *Manager) SendData(channelID string, flowHash uint32, payload []byte) bo
 	}
 
 	highPrio := isHighPriorityWGPayload(payload)
+	smallInteractive := !highPrio && len(payload) <= smallInteractiveWGMaxBytes
 
 	ch.mu.Lock()
 	ch.lastActive = time.Now()
@@ -713,6 +715,10 @@ func (m *Manager) SendData(channelID string, flowHash uint32, payload []byte) bo
 	if chosen == nil && ch.ctrl != nil && !ch.ctrl.closed.Load() {
 		chosen = ch.ctrl
 	}
+	// Route small interactive WG datagrams (ICMP ping, TCP ACK, SSH keystrokes, WG keepalives)
+	// via hiCh whenever hiCh has >=50% headroom reserved for handshakes, so saturated bulk uploads
+	// (e.g. Hysteria2 Brutal filling loCh) never tail-drop interactive probes or control ACKs.
+	useHiPrio := highPrio || (smallInteractive && chosen != nil && chosen.hiCh != nil && len(chosen.hiCh)*2 < cap(chosen.hiCh))
 	outbound := ch.outbound
 	ch.mu.Unlock()
 
@@ -722,7 +728,7 @@ func (m *Manager) SendData(channelID string, flowHash uint32, payload []byte) bo
 	if chosen == nil {
 		return false
 	}
-	return chosen.enqueue(payload, highPrio, &m.droppedTail)
+	return chosen.enqueue(payload, useHiPrio, &m.droppedTail)
 }
 
 // isHighPriorityWGPayload checks whether a wg-mesh 0x0A/0x0B/0x0C packet carries a WireGuard

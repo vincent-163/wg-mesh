@@ -547,6 +547,61 @@ func TestParseTLSBootstrap(t *testing.T) {
 	}
 }
 
+func TestSendDataProtectsSmallInteractivePacketsWhenBulkQueueFull(t *testing.T) {
+	mgr := &Manager{
+		channels:  make(map[string]*peerChannel),
+		dataLanes: 1,
+	}
+	lc := &laneConn{
+		role:   LaneRoleData,
+		hiCh:   make(chan queuedPacket, dataHiQueueCap),
+		loCh:   make(chan queuedPacket, dataLoQueueCap),
+		doneCh: make(chan struct{}),
+	}
+	mgr.channels["out:test:443"] = &peerChannel{
+		id:   "out:test:443",
+		data: []*laneConn{lc},
+	}
+
+	// Fill loCh completely with 1400B bulk WG data frames (msgType=4).
+	bulk := make([]byte, 1400)
+	bulk[0] = crypto.PacketRawDirectWG
+	bulk[crypto.RawDirectWGHdrSize] = 4
+	for i := 0; i < dataLoQueueCap; i++ {
+		if !mgr.SendData("out:test:443", 1, bulk) {
+			t.Fatalf("bulk enqueue %d failed before queue filled", i)
+		}
+	}
+	// One more bulk packet MUST tail-drop.
+	if mgr.SendData("out:test:443", 1, bulk) {
+		t.Fatal("expected extra bulk packet to tail-drop once loCh is full")
+	}
+	if mgr.droppedTail.Load() != 1 {
+		t.Fatalf("expected droppedTail=1, got %d", mgr.droppedTail.Load())
+	}
+
+	// Small interactive WG packet (e.g. 132B ICMP ping / TCP ACK, msgType=4) MUST succeed via hiCh!
+	pingPkt := make([]byte, 132)
+	pingPkt[0] = crypto.PacketRawDirectWG
+	pingPkt[crypto.RawDirectWGHdrSize] = 4
+	for i := 0; i < dataHiQueueCap/2; i++ {
+		if !mgr.SendData("out:test:443", 1, pingPkt) {
+			t.Fatalf("small interactive packet %d dropped while hiCh had >=50%% headroom", i)
+		}
+	}
+	// Once hiCh reaches 50% capacity, small interactive packets stop using hiCh (leaving 50% strictly for WG handshakes).
+	if mgr.SendData("out:test:443", 1, pingPkt) {
+		t.Fatal("expected small interactive packet to fall back to full loCh once hiCh reaches 50% cap")
+	}
+	// WG handshake (msgType=1) MUST still succeed into the reserved upper 50% of hiCh!
+	hsPkt := make([]byte, crypto.RawDirectWGHdrSize+148)
+	hsPkt[0] = crypto.PacketRawDirectWG
+	hsPkt[crypto.RawDirectWGHdrSize] = 1
+	if !mgr.SendData("out:test:443", 1, hsPkt) {
+		t.Fatal("WG handshake packet must still enqueue into reserved upper 50% of hiCh")
+	}
+}
+
 func ecdhPublicFromKey(k crypto.Key) (*ecdh.PublicKey, error) {
 	return ecdh.X25519().NewPublicKey(k[:])
 }

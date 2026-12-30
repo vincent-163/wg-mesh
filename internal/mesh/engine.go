@@ -394,7 +394,11 @@ type peerState struct {
 	relayEnteredAt      time.Time
 	relayLastProgressAt time.Time
 	relayActiveTxSince  time.Time
-	relayReasonBetter   bool
+	relayReasonBetter        bool
+	reclaimedFromRelayBetter bool
+	lastDirectReclaimAt      time.Time
+	relayBetterReclaimFails  int
+	directReclaimNotBefore   time.Time
 	relayInitRx         uint64
 	relayInitTx         uint64
 	relayInitHS         time.Time
@@ -5800,6 +5804,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 			ps.relayBetterStreak = 0
 		}
 
+		if (ps.linkMode == "direct" || ps.linkMode == "direct-tls" || ps.linkMode == "direct-nat") &&
+			directCtrlHealthy && ps.reclaimedFromRelayBetter && !ps.lastDirectReclaimAt.IsZero() &&
+			now.Sub(ps.lastDirectReclaimAt) >= relayBetterStableDirectResetAge {
+			ps.relayBetterReclaimFails = 0
+			ps.reclaimedFromRelayBetter = false
+			ps.directReclaimNotBefore = time.Time{}
+		}
+
 		switch ps.linkMode {
 		case "direct", "":
 			if directCtrlHealthy && directIsTLS {
@@ -5872,13 +5884,25 @@ func (e *Engine) probeAndEvaluateLinks() {
 						ps2.activeRelay = bestRelay
 						ps2.activeRelayPath = cloneKeySlice(bestRelayPath)
 						e.resetRelayProgressLocked(ps2, ws, hasWGStats, now)
-						ps2.relayReasonBetter = strings.HasPrefix(reason, "relay_better")
-						ps2.directBetterStreak = 0
+						isRelayBetter := strings.HasPrefix(reason, "relay_better")
+						if isRelayBetter {
+							e.recordRelayBetterEnterLocked(ps2, now)
+						} else {
+							ps2.relayReasonBetter = false
+							ps2.directBetterStreak = 0
+							ps2.reclaimedFromRelayBetter = false
+						}
 						ps2.activeEndpoint = localRelayEP
 						ps2.lastLinkSwitch = now
 						ps2.linkSwitchCount++
-						log.Printf("[link] peer=%s (%s) SWITCH direct -> relay:%s (endpoint=%s, reason=%s)",
-							pk.Short(), ps2.ip, formatRelayPathShort(bestRelayPath), localRelayEP, reason)
+						if isRelayBetter && ps2.relayBetterReclaimFails > 0 {
+							log.Printf("[link] peer=%s (%s) SWITCH direct -> relay:%s (endpoint=%s, reason=%s, reclaim_backoff=%v)",
+								pk.Short(), ps2.ip, formatRelayPathShort(bestRelayPath), localRelayEP, reason,
+								relayBetterReclaimBackoff(ps2.relayBetterReclaimFails))
+						} else {
+							log.Printf("[link] peer=%s (%s) SWITCH direct -> relay:%s (endpoint=%s, reason=%s)",
+								pk.Short(), ps2.ip, formatRelayPathShort(bestRelayPath), localRelayEP, reason)
+						}
 					}
 					e.mu.Unlock()
 					_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localRelayEP)
@@ -5954,14 +5978,20 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 				e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
-				ps.relayReasonBetter = true
-				ps.directBetterStreak = 0
+				e.recordRelayBetterEnterLocked(ps, now)
 				ps.betterRelayPathStreak = 0
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
-				log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> relay:%s (reason=relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%))",
-					pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath),
-					bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss))
+				if ps.relayBetterReclaimFails > 0 {
+					log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> relay:%s (reason=relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%), reclaim_backoff=%v)",
+						pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath),
+						bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss),
+						relayBetterReclaimBackoff(ps.relayBetterReclaimFails))
+				} else {
+					log.Printf("[link] peer=%s (%s) SWITCH direct-tls -> relay:%s (reason=relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%))",
+						pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath),
+						bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss))
+				}
 				pathToBuild := cloneKeySlice(bestRelayPath)
 				e.mu.Unlock()
 				e.requestRelayCircuitPath(pathToBuild, pk)
@@ -6249,8 +6279,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 				ps.activeRelay = bestRelay
 				ps.activeRelayPath = cloneKeySlice(bestRelayPath)
 				e.resetRelayProgressLocked(ps, ws, hasWGStats, now)
-				ps.relayReasonBetter = directCtrlHealthy
-				ps.directBetterStreak = 0
+				if directCtrlHealthy {
+					e.recordRelayBetterEnterLocked(ps, now)
+				} else {
+					ps.relayReasonBetter = false
+					ps.directBetterStreak = 0
+					ps.reclaimedFromRelayBetter = false
+				}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				reason := "direct_nat_degraded"
@@ -6258,8 +6293,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 					reason = fmt.Sprintf("relay_better(eff=%dms/loss=%.1f%%_vs_direct_eff=%dms/loss=%.1f%%)",
 						bestRelayScore, lossFloatToPct1(bestRelayLoss), directEffCost, lossFloatToPct1(directLoss))
 				}
-				log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> relay:%s (reason=%s)",
-					pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath), reason)
+				if directCtrlHealthy && ps.relayBetterReclaimFails > 0 {
+					log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> relay:%s (reason=%s, reclaim_backoff=%v)",
+						pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath), reason,
+						relayBetterReclaimBackoff(ps.relayBetterReclaimFails))
+				} else {
+					log.Printf("[link] peer=%s (%s) SWITCH direct-nat -> relay:%s (reason=%s)",
+						pk.Short(), ps.ip, formatRelayPathShort(bestRelayPath), reason)
+				}
 				pathToBuild := cloneKeySlice(bestRelayPath)
 				e.mu.Unlock()
 				e.requestRelayCircuitPath(pathToBuild, pk)
@@ -6390,13 +6431,15 @@ func (e *Engine) probeAndEvaluateLinks() {
 				directCleanForRecovery = directLoss < lossRecoveryMaxThreshold || directLoss <= bestRelayLoss+lossRecoveryMargin
 				directCostMargin = 15
 			}
+			reclaimBackoffActive := ps.relayReasonBetter && !directIsLAN &&
+				!ps.directReclaimNotBefore.IsZero() && now.Before(ps.directReclaimNotBefore)
 			directBeatsRelay := bestRelay.IsZero() || (directEffCost > 0 && directEffCost <= bestRelayScore+directCostMargin && directCleanForRecovery)
-			if directCtrlHealthy && !directBlockedByBackoff && directBeatsRelay {
+			if directCtrlHealthy && !directBlockedByBackoff && !reclaimBackoffActive && directBeatsRelay {
 				ps.directBetterStreak++
 			} else {
 				ps.directBetterStreak = 0
 			}
-			canReclaimHealthyRelay := ps.directOKStreak >= 2 && !directBlockedByBackoff && directBeatsRelay && cooldownPassed
+			canReclaimHealthyRelay := ps.directOKStreak >= 2 && !directBlockedByBackoff && !reclaimBackoffActive && directBeatsRelay && cooldownPassed
 			if ps.relayReasonBetter && !directIsLAN {
 				canReclaimHealthyRelay = canReclaimHealthyRelay && relaySwitchCooldown && ps.directBetterStreak >= directBetterStreakRequired
 			}
@@ -6417,8 +6460,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 							ps2.linkMode = "direct-tls"
 							ps2.activeRelay = crypto.Key{}
 							ps2.activeRelayPath = nil
-							ps2.relayReasonBetter = false
-							ps2.directBetterStreak = 0
+							e.recordDirectReclaimLocked(ps2, now)
 							ps2.activeEndpoint = localProxyEP
 							e.resetDataPlaneProgressLocked(ps2, ws, hasWGStats, now)
 							ps2.lastLinkSwitch = now
@@ -6443,8 +6485,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 							ps2.linkMode = "direct-nat"
 							ps2.activeRelay = crypto.Key{}
 							ps2.activeRelayPath = nil
-							ps2.relayReasonBetter = false
-							ps2.directBetterStreak = 0
+							e.recordDirectReclaimLocked(ps2, now)
 							ps2.activeEndpoint = localProxyEP
 							e.resetDataPlaneProgressLocked(ps2, ws, hasWGStats, now)
 							ps2.lastLinkSwitch = now
@@ -6464,8 +6505,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					ps.linkMode = "direct"
 					ps.activeRelay = crypto.Key{}
 					ps.activeRelayPath = nil
-					ps.relayReasonBetter = false
-					ps.directBetterStreak = 0
+					e.recordDirectReclaimLocked(ps, now)
 					ps.activeEndpoint = directEP
 					if passiveRoaming && nativeWGProven {
 						ps.activeEndpoint = ws.Endpoint
@@ -7822,11 +7862,73 @@ func (e *Engine) checkLoopbackDataPlaneStalledLocked(
 	if recentHS && !activeTxStall {
 		return false
 	}
+	if !activeTxStall && ws.TxBytes < ps.dataPlaneInitTx+256 {
+		directCtrlAlive := ps.directSession != nil && !ps.lastDirectPong.IsZero() && now.Sub(ps.lastDirectPong) <= 30*time.Second
+		if !e.isPeerRecentlyActiveLocked(ps, directCtrlAlive, now) {
+			// Peer has been offline (>5m since lastSeen) with no active outbound traffic:
+			// silently refresh baseline instead of looping 48s stall/TLS-recovery forever.
+			e.resetDataPlaneProgressLocked(ps, ws, hasWGStats, now)
+			return false
+		}
+	}
 	idleDur := now.Sub(ps.dataPlaneLastProgressAt).Round(time.Second)
 	log.Printf("[link] peer=%s (%s) %s WG data plane stalled (wg_ep=%s, last_hs=%v, idle=%v, tx_delta=%d)",
 		pk.Short(), ps.ip, ps.linkMode, ws.Endpoint, ws.LatestHandshake.Format(time.RFC3339), idleDur,
 		ws.TxBytes-ps.dataPlaneInitTx)
 	return true
+}
+
+const (
+	relayBetterShortLivedDirectWindow = 6 * time.Minute
+	relayBetterStableDirectResetAge   = 10 * time.Minute
+)
+
+func relayBetterReclaimBackoff(fails int) time.Duration {
+	switch {
+	case fails <= 0:
+		return 0
+	case fails == 1:
+		return 2 * time.Minute
+	case fails == 2:
+		return 5 * time.Minute
+	case fails == 3:
+		return 10 * time.Minute
+	default:
+		return 20 * time.Minute
+	}
+}
+
+// recordRelayBetterEnterLocked updates per-peer reclaim backoff when switching from a direct
+// mode to relay due to relay_better. If direct was recently reclaimed from relay_better and
+// degraded again within relayBetterShortLivedDirectWindow, apply exponential backoff
+// (2m -> 5m -> 10m -> 20m) to stop idle-probe <-> loaded-loss ping-pong storms.
+func (e *Engine) recordRelayBetterEnterLocked(ps *peerState, now time.Time) {
+	ps.relayReasonBetter = true
+	ps.directBetterStreak = 0
+	if ps.reclaimedFromRelayBetter && !ps.lastDirectReclaimAt.IsZero() && now.Sub(ps.lastDirectReclaimAt) < relayBetterShortLivedDirectWindow {
+		if ps.relayBetterReclaimFails < 4 {
+			ps.relayBetterReclaimFails++
+		}
+		ps.directReclaimNotBefore = now.Add(relayBetterReclaimBackoff(ps.relayBetterReclaimFails))
+	} else {
+		ps.relayBetterReclaimFails = 0
+		ps.directReclaimNotBefore = time.Time{}
+	}
+	ps.reclaimedFromRelayBetter = false
+}
+
+// recordDirectReclaimLocked records whether a relay -> direct/direct-nat/direct-tls switch
+// reclaimed an intentional relay_better path so short-lived failures back off exponentially.
+func (e *Engine) recordDirectReclaimLocked(ps *peerState, now time.Time) {
+	wasRelayBetter := ps.relayReasonBetter
+	ps.relayReasonBetter = false
+	ps.directBetterStreak = 0
+	if wasRelayBetter {
+		ps.reclaimedFromRelayBetter = true
+		ps.lastDirectReclaimAt = now
+	} else {
+		ps.reclaimedFromRelayBetter = false
+	}
 }
 
 // checkDirectWGStalledLocked monitors whether a peer in native "direct" mode is actually making

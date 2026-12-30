@@ -1599,3 +1599,134 @@ func TestHasHealthyTLSPathLocked_StandbyPreventsRedundantFallback(t *testing.T) 
 		t.Fatalf("expected hasHealthyTLSPathLocked=true for healthy primary TLS session")
 	}
 }
+
+// TestOfflinePeerNoLoopbackStallSpam verifies that an offline peer (>5m since lastSeen)
+// sitting in direct-nat with zero outbound traffic does NOT fire 48s stall/TLS-recovery
+// loops forever, while active outbound traffic or recently-seen peers still trigger stall detection.
+func TestOfflinePeerNoLoopbackStallSpam(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:      psk,
+		Hostname: "offline-stall-guard",
+		Subnet:   "192.168.37.0/24",
+		StateDir: t.TempDir(),
+		DryRunWG: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	eng.startedAt = now.Add(-2 * time.Hour)
+
+	peerPK := makeTestKey(221)
+	ps := eng.getOrCreatePeerLocked(peerPK)
+	ps.ip = "192.168.37.30"
+	ps.linkMode = "direct-nat"
+	ps.lastSeen = now.Add(-4 * time.Hour)
+	ps.dataPlaneEnteredAt = now.Add(-2 * time.Minute)
+	ps.dataPlaneLastProgressAt = now.Add(-2 * time.Minute)
+	ps.dataPlaneInitRx = 1000
+	ps.dataPlaneInitTx = 1000
+	ps.dataPlaneInitHS = now.Add(-4 * time.Hour)
+
+	offlineWS := wg.PeerRuntimeStats{
+		PublicKey:       peerPK.Base64(),
+		Endpoint:        "127.0.0.2:47533",
+		LatestHandshake: now.Add(-4 * time.Hour),
+		RxBytes:         1000,
+		TxBytes:         1000,
+	}
+	if eng.checkLoopbackDataPlaneStalledLocked(peerPK, ps, offlineWS, true, now) {
+		t.Fatal("offline peer (>5m since lastSeen, tx_delta=0) must NOT trigger loopback data-plane stall")
+	}
+	if !ps.dataPlaneLastProgressAt.Equal(now) {
+		t.Fatalf("expected silent baseline refresh for offline peer, got dataPlaneLastProgressAt=%v", ps.dataPlaneLastProgressAt)
+	}
+
+	// If real outbound traffic attempts to flow (+2048B) against a 4h-stale handshake,
+	// stall MUST trigger immediately so recovery wakes up without blackholing traffic.
+	ps.dataPlaneEnteredAt = now.Add(-2 * time.Minute)
+	ps.dataPlaneLastProgressAt = now.Add(-2 * time.Minute)
+	activeWS := offlineWS
+	activeWS.TxBytes = 3048
+	if !eng.checkLoopbackDataPlaneStalledLocked(peerPK, ps, activeWS, true, now) {
+		t.Fatal("expected active outbound traffic against 4h-stale handshake to trigger immediate stall recovery")
+	}
+
+	// A recently-seen peer (lastSeen 30s ago) with 4h-stale handshake MUST still trigger idle stall even at tx_delta=0.
+	ps.lastSeen = now.Add(-30 * time.Second)
+	ps.dataPlaneEnteredAt = now.Add(-2 * time.Minute)
+	ps.dataPlaneLastProgressAt = now.Add(-2 * time.Minute)
+	if !eng.checkLoopbackDataPlaneStalledLocked(peerPK, ps, offlineWS, true, now) {
+		t.Fatal("expected recently-seen peer with stale WG handshake to still trigger loopback stall")
+	}
+}
+
+// TestRelayBetterReclaimExponentialBackoff verifies that repeated short-lived direct reclaims
+// from relay_better (<6m before degrading again) escalate backoff (2m -> 5m -> 10m -> 20m)
+// to stop 2-minute idle-probe <-> loaded-loss ping-pong, while emergency failover on dead relay
+// remains immediate and 10m+ stable direct resets the backoff.
+func TestRelayBetterReclaimExponentialBackoff(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:      psk,
+		Hostname: "relay-backoff-test",
+		Subnet:   "192.168.37.0/24",
+		StateDir: t.TempDir(),
+		DryRunWG: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+
+	peerPK := makeTestKey(222)
+	ps := eng.getOrCreatePeerLocked(peerPK)
+	ps.ip = "192.168.37.23"
+
+	// 1. First relay_better enter (not recently reclaimed) -> 0 extra backoff.
+	eng.recordRelayBetterEnterLocked(ps, now)
+	if !ps.relayReasonBetter || ps.relayBetterReclaimFails != 0 || !ps.directReclaimNotBefore.IsZero() {
+		t.Fatalf("expected first relay_better enter to have 0 backoff, got fails=%d notBefore=%v",
+			ps.relayBetterReclaimFails, ps.directReclaimNotBefore)
+	}
+
+	// 2. Reclaim direct, then fail back into relay_better within 2m -> escalates 2m -> 5m -> 10m -> 20m -> 20m.
+	wantBackoffs := []time.Duration{2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 20 * time.Minute}
+	cur := now
+	for i, want := range wantBackoffs {
+		cur = cur.Add(time.Minute)
+		eng.recordDirectReclaimLocked(ps, cur)
+		if !ps.reclaimedFromRelayBetter {
+			t.Fatalf("step %d: expected reclaimedFromRelayBetter=true", i+1)
+		}
+		cur = cur.Add(2 * time.Minute) // < 6m short-lived direct!
+		eng.recordRelayBetterEnterLocked(ps, cur)
+		got := ps.directReclaimNotBefore.Sub(cur)
+		if got != want {
+			t.Fatalf("step %d: expected backoff=%v, got %v (fails=%d)", i+1, want, got, ps.relayBetterReclaimFails)
+		}
+	}
+
+	// 3. Reclaim direct and stay healthy >= 6m (e.g. 11m) before next relay_better -> resets backoff to 0.
+	cur = cur.Add(21 * time.Minute)
+	eng.recordDirectReclaimLocked(ps, cur)
+	cur = cur.Add(11 * time.Minute)
+	eng.recordRelayBetterEnterLocked(ps, cur)
+	if ps.relayBetterReclaimFails != 0 || !ps.directReclaimNotBefore.IsZero() {
+		t.Fatalf("expected stable direct (>=6m) to reset backoff, got fails=%d notBefore=%v",
+			ps.relayBetterReclaimFails, ps.directReclaimNotBefore)
+	}
+}

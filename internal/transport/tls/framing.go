@@ -51,7 +51,10 @@ func (fw *FrameWriter) computePadLen(payloadLen int) int {
 	if fw.disablePd {
 		return 0
 	}
-	var rb [2]byte
+	if fw.frameSeq >= initialPadCount && payloadLen > 96 {
+		return 0
+	}
+	var rb [1]byte
 	_, _ = rand.Read(rb[:])
 	r := int(rb[0])
 
@@ -59,11 +62,8 @@ func (fw *FrameWriter) computePadLen(payloadLen int) int {
 		// Break fixed handshake sizes across [32..255] bytes (capped to keep single-record friendly sizes)
 		return 32 + (r % 224)
 	}
-	if payloadLen <= 96 {
-		// Jitter keepalives and pings to eliminate periodic constant-length heartbeats
-		return r % 65
-	}
-	return 0
+	// Jitter keepalives and pings (<= 96B) to eliminate periodic constant-length heartbeats
+	return r % 65
 }
 
 // WriteFrame writes a single datagram frame with optional AnyTLS-style padding.
