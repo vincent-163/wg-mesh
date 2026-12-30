@@ -662,7 +662,35 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			candidate.rttMs > 2500 && candidate.rttMs > primary.rttMs*3 {
 			candidate = nil
 		}
-	} else if !dualDirectActive {
+	} else if dualDirectActive {
+		// In dualDirectActive mode, keep ps.directSession (status/control/LSA mirror) aligned with a
+		// markedly cleaner alive path whenever the current mirror is degraded (>=8% loss) while the
+		// other transport is clean (<4% loss), WITHOUT evicting the other transport or churning linkMode.
+		primLoss := primary.loss.rate()
+		if primLoss >= lossDegradedThreshold || primary.failStreak > 0 {
+			var cleaner *directPath
+			var cleanerEff int64
+			primEff := effectiveEdgeCostMs(primary.rttMs, primLoss)
+			for _, dp := range ps.directPaths {
+				if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(dp, now) || dp.rttMs <= 0 || !dp.largeOK {
+					continue
+				}
+				cl := dp.loss.rate()
+				ce := effectiveEdgeCostMs(dp.rttMs, cl)
+				if cl < lossRecoveryMaxThreshold && (primEff <= 0 || ce < primEff) {
+					if cleaner == nil || ce < cleanerEff {
+						cleaner = dp
+						cleanerEff = ce
+					}
+				}
+			}
+			if cleaner != nil {
+				e.syncPrimaryMirrorLocked(ps, cleaner)
+				primary = cleaner
+				primaryKey = cleaner.key
+			}
+		}
+	} else {
 		// When single-path active (not in dual-transport per-packet mode), promote a proven LAN path
 		// over WAN/TLS, a proven TLS path when PreferTLSWAN=true, or a markedly cleaner proven path.
 		// In dualDirectActive mode, per-packet scheduling already uses both UDP and TLS continuously,
@@ -1032,8 +1060,26 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 	if dualSched {
 		maxW := cands[0].weight
 		minW := cands[1].weight
-		if maxW > 0 && minW >= maxW*dualPathMinViableWeightRatio {
-			// Smooth Weighted Round-Robin across both transports using real-time (1-loss)^2 / RTT weights!
+		// If the best path is completely clean (<1% loss, healthy, not queue-congested) while the
+		// alternate path is actively degraded (>=8% loss or failing/unstable), protect the clean path
+		// from unnecessary packet loss by routing 100% onto it while retaining the alternate live as
+		// instant spillover & ready to re-enter SWRR the moment both paths become unstable/congested.
+		bestLoss := cands[0].dp.loss.rate()
+		if f := cands[0].dp.loss.fastRate(); f > bestLoss {
+			bestLoss = f
+		}
+		altLoss := cands[1].dp.loss.rate()
+		if f := cands[1].dp.loss.fastRate(); f > altLoss {
+			altLoss = f
+		}
+		bestSpotless := bestLoss < 0.01 && !cands[0].dp.unstable && cands[0].dp.failStreak == 0 && cands[0].tlsFill < 0.75
+		altDegraded := altLoss >= lossDegradedThreshold || cands[1].dp.unstable || cands[1].dp.failStreak > 0
+		if bestSpotless && altDegraded {
+			primary = cands[0].dp
+			spillover = cands[1].dp
+		} else if maxW > 0 && minW >= maxW*dualPathMinViableWeightRatio {
+			// Both paths are unstable/comparable (or TLS queue filling): Smooth Weighted Round-Robin
+			// across both transports using real-time (1-loss)^2 / RTT weights!
 			totalW := cands[0].weight + cands[1].weight
 			cands[0].dp.schedWeight += cands[0].weight
 			cands[1].dp.schedWeight += cands[1].weight

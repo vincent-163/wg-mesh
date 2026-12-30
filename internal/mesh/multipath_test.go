@@ -1904,4 +1904,31 @@ func TestDualDirectNonExclusiveAndPerPacketRTTLossScheduling(t *testing.T) {
 	if primHS == nil || dupHS == nil || primHS.transport == dupHS.transport {
 		t.Fatalf("expected WG handshake to duplicate across UDP and TLS, got prim=%v dup=%v", primHS, dupHS)
 	}
+
+	// 5. Spotless TLS (0% loss, 31ms) vs heavily degraded UDP (34% loss, 36ms) -> 100% on spotless TLS
+	//    while keeping UDP live as spillover, and pickRelayHopTargetLocked also picks spotless TLS!
+	dpTLS.rttMs = 31
+	dpTLS.loss.reset()
+	dpTLS.unstable = false
+	dpTLS.failStreak = 0
+	dpUDP.rttMs = 36
+	setLoss(dpUDP, 17, 33) // 34% loss
+	ps.directSession = udpSess // even if legacy mirror is still on degraded UDP!
+	ps.rawWGCap = true
+	for i := 0; i < 20; i++ {
+		prim, _, spill := eng.selectOutboundDirectPathsForPacketLocked(ps, 1200, false, now)
+		if prim == nil || prim.transport != "tls" || spill == nil || spill.transport != "udp" {
+			t.Fatalf("spotless TLS vs 34%%-loss UDP should route 100%% via TLS with UDP spillover, got prim=%v spill=%v", prim, spill)
+		}
+	}
+	_, hopTLS, hopOK := eng.pickRelayHopTargetLocked(ps, now)
+	if !hopOK || hopTLS != tlsChan {
+		t.Fatalf("expected pickRelayHopTargetLocked to choose clean TLS hop over 34%%-loss UDP, got ok=%v tls=%q", hopOK, hopTLS)
+	}
+	// Reconcile should also silently sync ps.directSession mirror to clean TLS without evicting UDP.
+	ev2, _, _ := eng.reconcileDirectPathsLocked(ps, now)
+	if len(ev2) != 0 || len(ps.directPaths) != 2 || ps.directSession.tlsChannelID != tlsChan {
+		t.Fatalf("expected reconcile to sync mirror to clean TLS while retaining live UDP: ev=%v n=%d sess=%v",
+			ev2, len(ps.directPaths), ps.directSession)
+	}
 }

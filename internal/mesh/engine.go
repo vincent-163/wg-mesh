@@ -2006,33 +2006,20 @@ func (e *Engine) matchActiveDirectPathLocked(ps *peerState, src *net.UDPAddr, tl
 }
 
 // pickRelayHopTargetLocked selects the best active direct transport (UDP addr or TLS channel)
-// to forward a 0x0B/0x0C relay datagram to peer ps, preferring ps.directSession and falling back
-// to the best alive path in ps.directPaths during multipath primary transitions.
+// to forward a 0x0B/0x0C relay datagram to peer ps, using the real-time per-packet multipath
+// scheduler across all alive UDP and TLS paths in ps.directPaths so relayed hops never get
+// pinned onto a degraded UDP path while a clean TLS path to the same hop is alive.
 func (e *Engine) pickRelayHopTargetLocked(ps *peerState, now time.Time) (*net.UDPAddr, string, bool) {
 	if ps == nil || !ps.rawWGCap {
 		return nil, "", false
 	}
+	if prim, _, _ := e.selectOutboundDirectPathsForPacketLocked(ps, 1200, false, now); prim != nil &&
+		(prim.remoteAddr != nil || prim.tlsChannelID != "") {
+		return prim.remoteAddr, prim.tlsChannelID, true
+	}
 	if ps.directSession != nil && ps.directSession.sess != nil && !ps.directSession.sess.IsExpired() &&
 		(ps.directSession.remoteAddr != nil || ps.directSession.tlsChannelID != "") {
 		return ps.directSession.remoteAddr, ps.directSession.tlsChannelID, true
-	}
-	var best *directPath
-	for _, dp := range ps.directPaths {
-		if dp == nil || dp.session == nil || dp.session.sess == nil || dp.session.sess.IsExpired() {
-			continue
-		}
-		if dp.remoteAddr == nil && dp.tlsChannelID == "" {
-			continue
-		}
-		if !e.isDirectPathAliveLocked(dp, now) {
-			continue
-		}
-		if best == nil || e.isPathBetterLocked(dp, best, now) {
-			best = dp
-		}
-	}
-	if best != nil {
-		return best.remoteAddr, best.tlsChannelID, true
 	}
 	return nil, "", false
 }
@@ -4921,12 +4908,23 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 		rps := e.peers[relayPub]
 		var relayAddr *net.UDPAddr
 		var relayTLSChan string
+		var relaySpillAddr *net.UDPAddr
+		var relaySpillTLSChan string
 		var relayRawCap bool
-		if rps != nil && rps.directSession != nil && rps.directSession.sess != nil &&
-			!rps.directSession.sess.IsExpired() && (rps.directSession.remoteAddr != nil || rps.directSession.tlsChannelID != "") {
-			relayAddr = rps.directSession.remoteAddr
-			relayTLSChan = rps.directSession.tlsChannelID
-			relayRawCap = rps.rawWGCap
+		if rps != nil && rps.rawWGCap {
+			relayRawCap = true
+			if prim, _, spill := e.selectOutboundDirectPathsForPacketLocked(rps, len(wgPacket), isWireGuardHandshakePayload(wgPacket), now); prim != nil {
+				relayAddr = prim.remoteAddr
+				relayTLSChan = prim.tlsChannelID
+				if spill != nil && spill != prim {
+					relaySpillAddr = spill.remoteAddr
+					relaySpillTLSChan = spill.tlsChannelID
+				}
+			} else if rps.directSession != nil && rps.directSession.sess != nil &&
+				!rps.directSession.sess.IsExpired() && (rps.directSession.remoteAddr != nil || rps.directSession.tlsChannelID != "") {
+				relayAddr = rps.directSession.remoteAddr
+				relayTLSChan = rps.directSession.tlsChannelID
+			}
 		}
 		var fwdID uint32
 		needCircuitReq := false
@@ -4960,6 +4958,9 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			binary.LittleEndian.PutUint32(raw[1:crypto.RawRelayWGHdrSize], fwdID)
 			copy(raw[crypto.RawRelayWGHdrSize:], wgPacket)
 			sent := e.sendDirectDataPlane(relayAddr, relayTLSChan, fwdID, raw)
+			if !sent && (relaySpillAddr != nil || relaySpillTLSChan != "") {
+				sent = e.sendDirectDataPlane(relaySpillAddr, relaySpillTLSChan, fwdID, raw)
+			}
 			if bp != nil {
 				rawPktPool.Put(bp)
 			}
