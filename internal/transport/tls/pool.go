@@ -565,6 +565,38 @@ func (m *Manager) HasActiveChannel(channelID string) bool {
 	return ch.activeConnCountLocked() > 0
 }
 
+// ChannelQueueFillRatio returns the minimum low-priority data queue occupancy in [0, 1]
+// across all live data lanes of channelID (0 = idle, 1 = all data lanes saturated).
+func (m *Manager) ChannelQueueFillRatio(channelID string) float64 {
+	if m == nil || channelID == "" {
+		return 0
+	}
+	m.mu.RLock()
+	ch := m.channels[channelID]
+	m.mu.RUnlock()
+	if ch == nil {
+		return 0
+	}
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	minFill := 1.0
+	found := false
+	for _, d := range ch.data {
+		if d == nil || d.closed.Load() || d.loCh == nil || cap(d.loCh) == 0 {
+			continue
+		}
+		found = true
+		f := float64(len(d.loCh)) / float64(cap(d.loCh))
+		if f < minFill {
+			minFill = f
+		}
+	}
+	if !found {
+		return 0
+	}
+	return minFill
+}
+
 // CloseChannel closes all TCP/TLS lanes belonging to channelID and removes it from the manager.
 // Used when failing over away from a degraded/stalled TLS path so the remote peer receives an
 // immediate FIN/EOF instead of remaining pinned to a zombie inbound TLS channel.

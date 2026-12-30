@@ -399,6 +399,8 @@ type peerState struct {
 	lastDirectReclaimAt      time.Time
 	relayBetterReclaimFails  int
 	directReclaimNotBefore   time.Time
+	udpLastUnstableAt        time.Time
+	tlsLastUnstableAt        time.Time
 	relayInitRx         uint64
 	relayInitTx         uint64
 	relayInitHS         time.Time
@@ -2828,7 +2830,9 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			oldPrimaryKey := directPathKeyForSession(ps.directSession)
 			if !sameTransportChan && oldPrimaryKey != "" {
 				if oldDP := ps.directPaths[oldPrimaryKey]; oldDP != nil && !curHealthyDirect {
+					oldDP.dataPlaneStalled = true
 					oldDP.markUnstable(now)
+					e.recordTransportInstabilityLocked(ps, oldDP.transport, now)
 				}
 			}
 			applyPQPSK()
@@ -4757,8 +4761,11 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	var directEnteredAt time.Time
 	var backupDirectAddr *net.UDPAddr
 	var backupTLSChan string
+	var spilloverDirectAddr *net.UDPAddr
+	var spilloverTLSChan string
 	var primaryPathKey string
 	var backupPathKey string
+	var spilloverPathKey string
 	if ok {
 		mode = ps.linkMode
 		relayPub = ps.activeRelay
@@ -4783,7 +4790,7 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			directCtrlHealthy = now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 			curHealthyLAN = destTLSChan == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 		}
-		if primaryDP, backupDP := e.selectOutboundDirectPathsLocked(ps, isWireGuardHandshakePayload(wgPacket), now); primaryDP != nil {
+		if primaryDP, backupDP, spillDP := e.selectOutboundDirectPathsForPacketLocked(ps, len(wgPacket), isWireGuardHandshakePayload(wgPacket), now); primaryDP != nil {
 			destDirectAddr = primaryDP.remoteAddr
 			destTLSChan = primaryDP.tlsChannelID
 			primaryPathKey = primaryDP.key
@@ -4791,6 +4798,11 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 				backupDirectAddr = backupDP.remoteAddr
 				backupTLSChan = backupDP.tlsChannelID
 				backupPathKey = backupDP.key
+			}
+			if spillDP != nil && (backupDP == nil || spillDP.key != backupDP.key) {
+				spilloverDirectAddr = spillDP.remoteAddr
+				spilloverTLSChan = spillDP.tlsChannelID
+				spilloverPathKey = spillDP.key
 			}
 		}
 		if ws, hasWG := e.wgStatsCache[destPub.Base64()]; hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
@@ -4837,6 +4849,10 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			raw[0] = crypto.PacketRawDirectWG
 			copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
 			sentPrimary := e.sendDirectDataPlane(destDirectAddr, destTLSChan, 0, raw)
+			sentSpillover := false
+			if !sentPrimary && (spilloverDirectAddr != nil || spilloverTLSChan != "") {
+				sentSpillover = e.sendDirectDataPlane(spilloverDirectAddr, spilloverTLSChan, 0, raw)
+			}
 			sentBackup := false
 			if backupDirectAddr != nil || backupTLSChan != "" {
 				sentBackup = e.sendDirectDataPlane(backupDirectAddr, backupTLSChan, 0, raw)
@@ -4844,14 +4860,19 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			if bp != nil {
 				rawPktPool.Put(bp)
 			}
-			if sentPrimary || sentBackup {
-				if primaryPathKey != "" || backupPathKey != "" {
+			if sentPrimary || sentSpillover || sentBackup {
+				if primaryPathKey != "" || spilloverPathKey != "" || backupPathKey != "" {
 					txNow := time.Now()
 					pktLen := uint64(len(wgPacket))
 					e.mu.Lock()
 					if ps2 := e.peers[destPub]; ps2 != nil && ps2.directPaths != nil {
 						if sentPrimary && primaryPathKey != "" {
 							if dp := ps2.directPaths[primaryPathKey]; dp != nil {
+								dp.recordData(pktLen, txNow, true)
+							}
+						}
+						if sentSpillover && spilloverPathKey != "" {
+							if dp := ps2.directPaths[spilloverPathKey]; dp != nil {
 								dp.recordData(pktLen, txNow, true)
 							}
 						}
@@ -5627,8 +5648,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 		primaryKey3d := directPathKeyForSession(ps.directSession)
 		primaryDP3d := ps.directPaths[primaryKey3d]
 		primaryUnstable3d := primaryDP3d != nil && primaryDP3d.unstable
+		recentTransportInstability := (!ps.udpLastUnstableAt.IsZero() && now.Sub(ps.udpLastUnstableAt) <= dualTransportInstabilityWindow) ||
+			(!ps.tlsLastUnstableAt.IsZero() && now.Sub(ps.tlsLastUnstableAt) <= dualTransportInstabilityWindow)
 		redundantDialIntv := defaultRedundantDialInterval
-		if directCtrlHealthy && !primaryUnstable3d {
+		if directCtrlHealthy && !primaryUnstable3d && !recentTransportInstability {
 			redundantDialIntv = 60 * time.Second
 		}
 		if !e.cfg.PowerSave && !ps.peerPowerSave && !e.cfg.DisableDirect && ps.ip != "" && !directIsLANNow && peerRecentlyActive3c &&
@@ -5780,6 +5803,13 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if ps.directRTTMs > 0 {
 			directEffCost = effectiveEdgeCostMs(ps.directRTTMs, directLoss)
 		}
+		dualDirectActive := !directIsLAN && e.isDualDirectActiveLocked(ps, now)
+		if dualDirectActive {
+			if _, bestL, bestEff, okBest := e.bestDirectPathMetricsLocked(ps, now); okBest {
+				directLoss = bestL
+				directEffCost = bestEff
+			}
+		}
 
 		// Check if a loss-aware relay path is dramatically better than direct WAN (NEVER kick a healthy
 		// low-loss same-LAN direct peer onto a public WAN relay due to Wi-Fi bulk-transfer bufferbloat!).
@@ -5836,22 +5866,32 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 				continue
 			}
-			if directCtrlHealthy && directWGBlocked {
-				// Native :51820 blocked by NAT, but our :51821 Noise UDP punched both NATs -> use direct-nat P2P!
+			if directCtrlHealthy && (directWGBlocked || dualDirectActive) {
+				// Native :51820 blocked by NAT OR non-exclusive dual-transport (UDP+TLS) active-active
+				// mode enabled: route via local loopback proxy so per-packet RTT/loss scheduler can
+				// dispatch every packet across both UDP and TLS without mutual exclusion!
 				e.mu.Unlock()
 				localProxyEP, err := e.relays.GetOrCreate(pk)
 				if err == nil {
 					e.mu.Lock()
 					if ps2, ok := e.peers[pk]; ok {
-						ps2.linkMode = "direct-nat"
+						if ps2.directSession != nil && ps2.directSession.tlsChannelID != "" {
+							ps2.linkMode = "direct-tls"
+						} else {
+							ps2.linkMode = "direct-nat"
+						}
 						ps2.activeRelay = crypto.Key{}
 						ps2.activeRelayPath = nil
 						ps2.activeEndpoint = localProxyEP
 						e.resetDataPlaneProgressLocked(ps2, ws, hasWGStats, now)
 						ps2.lastLinkSwitch = now
 						ps2.linkSwitchCount++
-						log.Printf("[link] peer=%s (%s) SWITCH direct -> direct-nat (endpoint=%s, rtt=%dms, reason=nat_wg_port_blocked)",
-							pk.Short(), ps2.ip, localProxyEP, ps2.directRTTMs)
+						reason := "nat_wg_port_blocked"
+						if dualDirectActive && !directWGBlocked {
+							reason = "dual_direct_multipath"
+						}
+						log.Printf("[link] peer=%s (%s) SWITCH direct -> %s (endpoint=%s, rtt=%dms, reason=%s)",
+							pk.Short(), ps2.ip, ps2.linkMode, localProxyEP, ps2.directRTTMs, reason)
 					}
 					e.mu.Unlock()
 					_ = e.wgMgr.SetPeerEndpoint(pk.Base64(), localProxyEP)
@@ -5930,7 +5970,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			}
 			// 1. If the active direct session is already a healthy, large-packet-verified UDP session
 			//    (e.g. rotated after TLS degraded, or upgraded to LAN), switch linkMode cleanly to UDP.
-			if directCtrlHealthy && !directIsTLS && !e.cfg.PreferTLSWAN && ps.directLargeOK && ps.directOKStreak >= 2 && cooldownPassed {
+			if directCtrlHealthy && !directIsTLS && !e.cfg.PreferTLSWAN && !dualDirectActive && ps.directLargeOK && ps.directOKStreak >= 2 && cooldownPassed {
 				directEP := e.computeDirectWGEndpointLocked(ps)
 				if !directWGBlocked && (directEP != "" || (passiveRoaming && nativeWGProven)) {
 					ps.linkMode = "direct"
@@ -6012,7 +6052,11 @@ func (e *Engine) probeAndEvaluateLinks() {
 					chID := ps.directSession.tlsChannelID
 					pathKey := directPathKeyForSession(ps.directSession)
 					if dp := ps.directPaths[pathKey]; dp != nil {
+						if tlsWGStalled {
+							dp.dataPlaneStalled = true
+						}
 						dp.markUnstable(now)
+						e.recordTransportInstabilityLocked(ps, dp.transport, now)
 						// Only close immediately if the TCP/TLS channel is already dead; otherwise keep it
 						// retained in ps.directPaths until replacement path graduates (proven bytes + survival age).
 						if !e.isDirectPathAliveLocked(dp, now) {
@@ -6157,7 +6201,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 				if ps.directSession != nil && ps.directSession.tlsChannelID == "" {
 					pathKey := directPathKeyForSession(ps.directSession)
 					if dp := ps.directPaths[pathKey]; dp != nil {
+						dp.dataPlaneStalled = true
 						dp.markUnstable(now)
+						e.recordTransportInstabilityLocked(ps, dp.transport, now)
 					}
 					ps.directSession = nil
 				}
@@ -6229,8 +6275,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 				continue
 			}
-			// 2. Upgrade back to 1-layer native kernel direct WG when unblocked (LAN, public peer, verified Cone NAT, or proven roaming).
-			if directCtrlHealthy && !directWGBlocked && (nativeWGProven || (ps.directOKStreak >= 2 && cooldownPassed)) {
+			// 2. Upgrade back to 1-layer native kernel direct WG when unblocked (LAN, public peer, verified Cone NAT, or proven roaming),
+			//    UNLESS non-exclusive dual-transport (UDP+TLS) active-active scheduling is engaged (which needs the loopback proxy).
+			if directCtrlHealthy && !directWGBlocked && !dualDirectActive && (nativeWGProven || (ps.directOKStreak >= 2 && cooldownPassed)) {
 				directEP := e.computeDirectWGEndpointLocked(ps)
 				if directEP != "" || (passiveRoaming && nativeWGProven) {
 					ps.linkMode = "direct"
@@ -6475,7 +6522,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					continue
 				}
 				directEP := e.computeDirectWGEndpointLocked(ps)
-				if directWGBlocked || (directEP == "" && !(passiveRoaming && nativeWGProven)) {
+				if directWGBlocked || dualDirectActive || (directEP == "" && !(passiveRoaming && nativeWGProven)) {
 					// Upgrade relay -> direct-nat (P2P over NAT-punched UDP :51821, keeping same local proxy socket!)
 					e.mu.Unlock()
 					localProxyEP, err := e.relays.GetOrCreate(pk)

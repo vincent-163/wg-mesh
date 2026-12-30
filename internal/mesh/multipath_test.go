@@ -1730,3 +1730,178 @@ func TestRelayBetterReclaimExponentialBackoff(t *testing.T) {
 			ps.relayBetterReclaimFails, ps.directReclaimNotBefore)
 	}
 }
+
+// TestDualDirectNonExclusiveAndPerPacketRTTLossScheduling verifies:
+//  1. Live UDP and TLS paths on an unstable WAN peer are NEVER mutually exclusive:
+//     reconcileDirectPathsLocked retains both UDP and TLS even after one transport graduates.
+//  2. Outbound packets are scheduled per-packet via Smooth Weighted Round-Robin (SWRR) using
+//     real-time RTT & loss weights ((1-loss)^2 / RTT_ms), dynamically shifting share immediately
+//     when either path's RTT or loss changes, without waiting for linkMode switches.
+//  3. Large packets (>1000B) bypass an MTU-broken path while keeping alternate spillover available,
+//     and WG handshakes duplicate across both UDP and TLS.
+func TestDualDirectNonExclusiveAndPerPacketRTTLossScheduling(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:      psk,
+		Hostname: "dual-direct-sched",
+		Subnet:   "192.168.37.0/24",
+		StateDir: t.TempDir(),
+		DryRunWG: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+
+	peerPK := makeTestKey(230)
+	ps := eng.getOrCreatePeerLocked(peerPK)
+	ps.ip = "192.168.37.7"
+	ps.linkMode = "direct-tls"
+
+	udpAddr := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+	tlsChan := "out:74.211.104.103:443"
+	udpSess := &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: peerPK, LocalIndex: 9401, IsPQFull: true, CreatedAt: now},
+		remoteAddr: udpAddr,
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	tlsSess := &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerPK, LocalIndex: 9402, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsChan,
+		isDirect:     true,
+		lastUsed:     now,
+	}
+
+	dpUDP, _ := eng.upsertDirectPathLocked(ps, udpSess, now)
+	dpTLS, _ := eng.upsertDirectPathLocked(ps, tlsSess, now)
+	ps.directSession = tlsSess
+	ps.lastDirectPong = now
+
+	// 1. Both paths alive; UDP had transient instability while TLS graduated -> MUST NOT evict live UDP!
+	dpUDP.createdAt = now.Add(-2 * time.Minute)
+	dpUDP.lastPongAt = now
+	dpUDP.rttMs = 100
+	dpUDP.largeOK = true
+	dpUDP.markUnstable(now.Add(-10 * time.Second)) // live but unstable (not dead, not dataPlaneStalled)
+
+	dpTLS.createdAt = now.Add(-2 * time.Minute)
+	dpTLS.lastPongAt = now
+	dpTLS.rttMs = 100
+	dpTLS.largeOK = true
+	dpTLS.consecDataBytes = eng.pathMinProvenBytes * 2
+	dpTLS.consecDataPkts = eng.pathMinProvenPkts * 2
+
+	evicted, _, _ := eng.reconcileDirectPathsLocked(ps, now)
+	if len(evicted) != 0 {
+		t.Fatalf("live cross-transport UDP path must NOT be evicted when TLS proves itself: evicted=%v", evicted)
+	}
+	if len(ps.directPaths) != 2 {
+		t.Fatalf("expected both UDP and TLS paths retained non-exclusively, got %d paths", len(ps.directPaths))
+	}
+	if !eng.isDualDirectActiveLocked(ps, now) {
+		t.Fatal("expected isDualDirectActiveLocked=true when UDP+TLS coexist with recent instability")
+	}
+
+	// Helper to feed exact loss ratio into a directPath's lossTracker.
+	setLoss := func(dp *directPath, losses, successes int) {
+		dp.loss.reset()
+		for i := 0; i < losses; i++ {
+			dp.loss.observe(true, 1.0, now)
+		}
+		for i := 0; i < successes; i++ {
+			dp.loss.observe(false, 1.0, now)
+		}
+	}
+
+	// 2a. Equal RTT (100ms) and equal 10% loss on both UDP & TLS -> ~50/50 split with spillover always set.
+	dpUDP.unstable = false
+	dpUDP.failStreak = 0
+	dpUDP.rttMs = 100
+	dpTLS.rttMs = 100
+	setLoss(dpUDP, 1, 9) // 10% loss
+	setLoss(dpTLS, 1, 9) // 10% loss
+
+	udpCount, tlsCount := 0, 0
+	for i := 0; i < 100; i++ {
+		prim, dup, spill := eng.selectOutboundDirectPathsForPacketLocked(ps, 1200, false, now)
+		if prim == nil || spill == nil || prim == spill {
+			t.Fatalf("pkt %d: expected distinct primary and spillover across UDP+TLS, got prim=%v spill=%v", i, prim, spill)
+		}
+		if dup != nil {
+			t.Fatalf("pkt %d: healthy dual-path data packet should not needlessly duplicate: dup=%v", i, dup)
+		}
+		if prim.transport == "udp" {
+			udpCount++
+		} else {
+			tlsCount++
+		}
+	}
+	if udpCount != 50 || tlsCount != 50 {
+		t.Fatalf("expected 50/50 split on equal RTT & loss, got udp=%d tls=%d", udpCount, tlsCount)
+	}
+
+	// 2b. UDP degrades to 50% loss (delivery=0.5 -> w=2.5) while TLS stays 10% loss (delivery=0.9 -> w=8.1)
+	//     -> TLS should immediately receive ~76% of packets (expected ~76/24).
+	setLoss(dpUDP, 5, 5) // 50% loss
+	setLoss(dpTLS, 1, 9) // 10% loss
+	dpUDP.schedWeight = 0
+	dpTLS.schedWeight = 0
+	udpCount, tlsCount = 0, 0
+	for i := 0; i < 100; i++ {
+		prim, _, _ := eng.selectOutboundDirectPathsForPacketLocked(ps, 1200, false, now)
+		if prim.transport == "udp" {
+			udpCount++
+		} else {
+			tlsCount++
+		}
+	}
+	if tlsCount < 70 || tlsCount > 82 || udpCount < 18 || udpCount > 30 {
+		t.Fatalf("expected ~76%% TLS / ~24%% UDP when UDP=50%% loss vs TLS=10%% loss, got tls=%d udp=%d", tlsCount, udpCount)
+	}
+
+	// 2c. Instant real-time reversal: TLS spikes to 300ms + 40% loss (w=1.2), UDP recovers to 100ms + 5% loss (w=9.025)
+	//     -> UDP should immediately jump to ~88% of packets!
+	dpTLS.rttMs = 300
+	setLoss(dpTLS, 4, 6) // 40% loss
+	dpUDP.rttMs = 100
+	setLoss(dpUDP, 1, 19) // 5% loss
+	dpUDP.schedWeight = 0
+	dpTLS.schedWeight = 0
+	udpCount, tlsCount = 0, 0
+	for i := 0; i < 100; i++ {
+		prim, _, _ := eng.selectOutboundDirectPathsForPacketLocked(ps, 1200, false, now)
+		if prim.transport == "udp" {
+			udpCount++
+		} else {
+			tlsCount++
+		}
+	}
+	if udpCount < 82 || udpCount > 94 {
+		t.Fatalf("expected ~88%% UDP after real-time TLS degradation, got udp=%d tls=%d", udpCount, tlsCount)
+	}
+
+	// 3. Large-packet MTU blackhole on UDP -> 1400B packets go 100% to TLS while small 120B packets still share both.
+	dpUDP.largeOK = false
+	dpUDP.largeFailStreak = largeProbeFailThreshold
+	for i := 0; i < 20; i++ {
+		prim, _, _ := eng.selectOutboundDirectPathsForPacketLocked(ps, 1400, false, now)
+		if prim.transport != "tls" {
+			t.Fatalf("large 1400B packet must bypass MTU-broken UDP path, got %s", prim.transport)
+		}
+	}
+	dpUDP.largeOK = true
+	dpUDP.largeFailStreak = 0
+
+	// 4. WireGuard handshake packet duplicates across BOTH UDP and TLS.
+	primHS, dupHS, _ := eng.selectOutboundDirectPathsForPacketLocked(ps, 148, true, now)
+	if primHS == nil || dupHS == nil || primHS.transport == dupHS.transport {
+		t.Fatalf("expected WG handshake to duplicate across UDP and TLS, got prim=%v dup=%v", primHS, dupHS)
+	}
+}
