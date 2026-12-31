@@ -657,13 +657,14 @@ func (e *Engine) bestNonLANUDPPathLocked(ps *peerState, now time.Time) *directPa
 
 // hasAliveDualDirectTransportsLocked reports whether peer ps currently has at least one viable
 // (non-excessive-latency) non-LAN UDP direct path AND at least one viable REALITY-PSK TLS path,
-// OR >= 2 viable non-LAN UDP paths (multi-public-IP / transparent forwarder coexistence).
+// OR >= 2 verified (measured RTT > 0) viable non-LAN/non-loopback UDP paths (multi-public-IP /
+// transparent forwarder coexistence).
 func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time) bool {
 	if ps == nil || len(ps.directPaths) < 2 {
 		return false
 	}
 	bestRef := e.bestHealthyDirectRefLocked(ps, now)
-	udpCount, tlsCount := 0, 0
+	udpCount, verifiedUDPCount, tlsCount := 0, 0, 0
 	for _, dp := range ps.directPaths {
 		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
 			continue
@@ -673,10 +674,13 @@ func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time
 		}
 		if dp.transport == "tls" {
 			tlsCount++
-		} else if dp.remoteAddr != nil && !e.isPrivateLANIP(dp.remoteAddr.IP) {
+		} else if dp.remoteAddr != nil && !e.isPrivateLANIP(dp.remoteAddr.IP) && !dp.remoteAddr.IP.IsLoopback() {
 			udpCount++
+			if dp.rttMs > 0 {
+				verifiedUDPCount++
+			}
 		}
-		if (udpCount >= 1 && tlsCount >= 1) || udpCount >= 2 {
+		if (udpCount >= 1 && tlsCount >= 1) || verifiedUDPCount >= 2 {
 			return true
 		}
 	}
