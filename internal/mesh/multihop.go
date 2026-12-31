@@ -103,6 +103,34 @@ func formatRelayPathShort(path []crypto.Key) string {
 	return strings.Join(parts, "->")
 }
 
+// isDirectNeighborRelayEligibleLocked reports whether our direct link to neighbor rps is
+// healthy enough to carry relayed traffic (as our first-hop relay or as an advertised LSA edge).
+// Excludes peers whose own linkMode has fallen back to "relay" (we don't even trust our direct
+// link to reach rps itself), peers failing large-MTU probes, or peers whose active direct
+// transport is currently in WG data-plane stall backoff.
+func (e *Engine) isDirectNeighborRelayEligibleLocked(rps *peerState, now time.Time, pongGrace time.Duration) bool {
+	if rps == nil || rps.directSession == nil || rps.directSession.sess == nil || rps.directSession.sess.IsExpired() {
+		return false
+	}
+	if rps.linkMode == "relay" {
+		return false
+	}
+	pongWin := e.peerDirectPongTimeoutLocked(rps) + pongGrace
+	if now.Sub(rps.lastDirectPong) >= pongWin || rps.directFailStreak >= 4 {
+		return false
+	}
+	if rps.directLargeFailStreak >= largeProbeFailThreshold {
+		return false
+	}
+	if rps.directSession.tlsChannelID != "" && !rps.directTLSFailedUntil.IsZero() && now.Before(rps.directTLSFailedUntil) {
+		return false
+	}
+	if rps.directSession.tlsChannelID == "" && !rps.directUDPFailedUntil.IsZero() && now.Before(rps.directUDPFailedUntil) {
+		return false
+	}
+	return true
+}
+
 // refreshLocalLSALocked builds/updates this node's own Link-State Advertisement from
 // currently healthy direct neighbors (with measured RTT).
 func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
@@ -122,19 +150,7 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 			if pk == selfPub || ps == nil {
 				continue
 			}
-			if ps.directSession == nil || ps.directSession.sess == nil || ps.directSession.sess.IsExpired() {
-				continue
-			}
-			pongWin := e.peerDirectPongTimeoutLocked(ps) + 5*time.Second
-			if now.Sub(ps.lastDirectPong) >= pongWin || ps.directFailStreak >= 4 ||
-				ps.directLargeFailStreak >= largeProbeFailThreshold || ps.directRTTMs <= 0 {
-				continue
-			}
-			// Never advertise a direct edge whose active transport is currently in WG data-plane stall backoff.
-			if ps.directSession.tlsChannelID != "" && !ps.directTLSFailedUntil.IsZero() && now.Before(ps.directTLSFailedUntil) {
-				continue
-			}
-			if ps.directSession.tlsChannelID == "" && !ps.directUDPFailedUntil.IsZero() && now.Before(ps.directUDPFailedUntil) {
+			if !e.isDirectNeighborRelayEligibleLocked(ps, now, 5*time.Second) || ps.directRTTMs <= 0 {
 				continue
 			}
 			blendedLoss, fastLoss, slowLoss := e.peerDirectLossAllLocked(ps)
@@ -646,10 +662,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 		if rPub == selfPub || rPub == targetPub || rps == nil {
 			continue
 		}
-		if rps.directSession == nil || rps.directSession.sess == nil || rps.directSession.sess.IsExpired() {
-			continue
-		}
-		if now.Sub(rps.lastDirectPong) > e.peerDirectPongTimeoutLocked(rps)+5*time.Second || rps.directFailStreak >= 4 {
+		if !e.isDirectNeighborRelayEligibleLocked(rps, now, 5*time.Second) {
 			continue
 		}
 		hop1 := rps.directRTTMs
@@ -872,7 +885,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 	if e.inboundMultiHopPaths != nil {
 		if ent, ok := e.inboundMultiHopPaths[targetPub]; ok && now.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 {
 			first := ent.relays[0]
-			if rps, okR := e.peers[first]; okR && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < e.peerDirectPongTimeoutLocked(rps)+5*time.Second {
+			if rps, okR := e.peers[first]; okR && e.isDirectNeighborRelayEligibleLocked(rps, now, 5*time.Second) {
 				hop1Loss := e.peerDirectLossRateLocked(rps)
 				rtt := rps.directRTTMs + int64(len(ent.relays))*25
 				score := effectiveEdgeCostMs(rps.directRTTMs, hop1Loss) + int64(len(ent.relays))*25
@@ -891,7 +904,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 	if ps != nil && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() &&
 		now.Sub(ps.relayedSession.lastUsed) <= lsaTTL {
 		rp := ps.relayedSession.viaRelay
-		if rps, ok := e.peers[rp]; ok && rps.directSession != nil && !rps.directSession.sess.IsExpired() && now.Sub(rps.lastDirectPong) < e.peerDirectPongTimeoutLocked(rps)+5*time.Second {
+		if rps, ok := e.peers[rp]; ok && e.isDirectNeighborRelayEligibleLocked(rps, now, 5*time.Second) {
 			relayReachesTarget := false
 			var hop2Loss float64
 			if rc, okRC := ps.relayCandidates[rp]; okRC && now.Sub(rc.lastSeen) <= lsaTTL {
@@ -940,8 +953,7 @@ func (e *Engine) isRelayPathHealthyLocked(targetPub crypto.Key, relayPath []cryp
 	}
 	r1 := relayPath[0]
 	rps, ok := e.peers[r1]
-	if !ok || rps == nil || rps.directSession == nil || rps.directSession.sess == nil ||
-		rps.directSession.sess.IsExpired() || now.Sub(rps.lastDirectPong) >= e.peerDirectPongTimeoutLocked(rps) || rps.directFailStreak >= 4 {
+	if !ok || !e.isDirectNeighborRelayEligibleLocked(rps, now, 0) {
 		return false
 	}
 	if len(relayPath) == 1 {

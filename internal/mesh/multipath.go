@@ -702,14 +702,49 @@ func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time
 	return false
 }
 
+// hasAliveDualDirectRawLocked reports whether peer ps physically has >=2 alive non-LAN
+// multi-path direct sessions (>=1 UDP + >=1 TLS, or >=2 verified UDP), without filtering
+// transient RTT spikes. Used to preserve an already-latched dualDirectActive mode across
+// brief congestion RTT spikes so linkMode does not bounce direct-nat <-> direct every 4s.
+func (e *Engine) hasAliveDualDirectRawLocked(ps *peerState, now time.Time) bool {
+	if ps == nil || len(ps.directPaths) < 2 {
+		return false
+	}
+	udpCount, verifiedUDPCount, tlsCount := 0, 0, 0
+	for _, dp := range ps.directPaths {
+		if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
+			continue
+		}
+		if dp.transport == "tls" {
+			tlsCount++
+		} else if dp.remoteAddr != nil && !e.isPrivateLANIP(dp.remoteAddr.IP) && !dp.remoteAddr.IP.IsLoopback() {
+			udpCount++
+			if dp.rttMs > 0 {
+				verifiedUDPCount++
+			}
+		}
+		if (udpCount >= 1 && tlsCount >= 1) || verifiedUDPCount >= 2 {
+			return true
+		}
+	}
+	return false
+}
+
 // isDualDirectActiveLocked reports whether peer ps should operate in non-exclusive active-active
 // multi-path mode (per-packet RTT/loss scheduling across viable UDP+TLS or multi-IP UDP paths).
 // Enabled whenever a non-LAN peer has >=2 viable paths alive and either transport is currently or
 // recently (within 30m) unstable/lossy. Excessively high-latency paths are ignored.
 // Applies a 5-minute hysteresis latch once engaged so fast-window EWMA loss hovering near
-// lossNoiseFloor cannot bounce linkMode between direct-nat and direct every ~15s.
+// lossNoiseFloor or transient congestion RTT spikes cannot bounce linkMode between direct-nat
+// and direct every few seconds.
 func (e *Engine) isDualDirectActiveLocked(ps *peerState, now time.Time) bool {
 	if !e.hasAliveDualDirectTransportsLocked(ps, now) {
+		// Preserve an active 5m hysteresis latch across transient congestion RTT spikes
+		// as long as >=2 direct paths are still physically alive (SWRR shifts traffic to the
+		// fast path without tearing down/rebuilding the loopback proxy every 4s).
+		if !ps.dualDirectLatchUntil.IsZero() && now.Before(ps.dualDirectLatchUntil) && e.hasAliveDualDirectRawLocked(ps, now) {
+			return true
+		}
 		return false
 	}
 	bestRef := e.bestHealthyDirectRefLocked(ps, now)

@@ -245,3 +245,156 @@ func TestPeerDirectNATBackoffEscalation(t *testing.T) {
 			directWGBackoffDuration, ps2.peerDirectNATBackoffCount, ps2.directWGFailedUntil.Sub(now))
 	}
 }
+
+func TestDualDirectLatchSurvivesTransientRTTSpike(t *testing.T) {
+	eng := newGossipTestEngine(t, 247)
+	now := time.Now()
+	peerAli := makeTestKey(248)
+	udpAddr := &net.UDPAddr{IP: net.ParseIP("59.110.138.44"), Port: 51831}
+	udpSess := &activeSession{sess: &crypto.TransportSession{RemotePub: peerAli, CreatedAt: now, IsPQFull: true}, remoteAddr: udpAddr, isDirect: true, lastUsed: now}
+	tlsSess := &activeSession{sess: &crypto.TransportSession{RemotePub: peerAli, CreatedAt: now, IsPQFull: true}, tlsChannelID: "out:59.110.138.44:443", isDirect: true, lastUsed: now}
+
+	udpDP := &directPath{
+		key:        directPathKey(udpAddr, ""),
+		transport:  "udp",
+		remoteAddr: udpAddr,
+		session:    udpSess,
+		createdAt:  now.Add(-10 * time.Minute),
+		lastPongAt: now,
+		rttMs:      45,
+		largeOK:    true,
+	}
+	tlsDP := &directPath{
+		key:          directPathKey(nil, "out:59.110.138.44:443"),
+		transport:    "tls",
+		tlsChannelID: "out:59.110.138.44:443",
+		session:      tlsSess,
+		createdAt:    now.Add(-10 * time.Minute),
+		lastPongAt:   now,
+		rttMs:        55,
+		largeOK:      true,
+	}
+	ps := &peerState{
+		pubKey:        peerAli,
+		ip:            "192.168.37.9",
+		directSession: udpSess,
+		directPaths: map[string]*directPath{
+			udpDP.key: udpDP,
+			tlsDP.key: tlsDP,
+		},
+	}
+
+	// Engage dualDirectActive via a loss pulse (sets 5m latch), then recover UDP to clean.
+	udpDP.loss.observe(true, 1.0, now)
+	if !eng.isDualDirectActiveLocked(ps, now) {
+		t.Fatal("expected dualDirectActive=true on loss pulse")
+	}
+	udpDP.loss.reset()
+
+	// Transient congestion RTT spike on TLS (>4x UDP RTT) 30s later:
+	// hasAliveDualDirectTransportsLocked filters it out, BUT the 5m latch MUST hold
+	// while TLS is still physically alive so linkMode doesn't bounce direct-nat <-> direct every 4s.
+	tSpike := now.Add(30 * time.Second)
+	udpDP.lastPongAt = tSpike
+	tlsDP.lastPongAt = tSpike
+	tlsDP.rttMs = 350 // > 4x of 45ms clean UDP
+	if eng.hasAliveDualDirectTransportsLocked(ps, tSpike) {
+		t.Fatal("expected hasAliveDualDirectTransportsLocked=false when TLS RTT spikes >4x")
+	}
+	if !eng.isDualDirectActiveLocked(ps, tSpike) {
+		t.Fatal("expected dualDirectActive latch to hold across transient RTT spike while both paths are alive")
+	}
+
+	// If TLS genuinely dies (no pong > 60s), dualDirectActive MUST exit immediately.
+	tDead := now.Add(60 * time.Second)
+	udpDP.lastPongAt = tDead
+	tlsDP.lastPongAt = tDead.Add(-60 * time.Second)
+	if eng.isDualDirectActiveLocked(ps, tDead) {
+		t.Fatal("expected dualDirectActive=false when secondary path is genuinely dead")
+	}
+
+	// Restore TLS alive with persistent high RTT after latch expires -> cleanly exits dualDirectActive.
+	tExpired := now.Add(5*time.Minute + 2*time.Second)
+	udpDP.lastPongAt = tExpired
+	tlsDP.lastPongAt = tExpired
+	tlsDP.rttMs = 350
+	if eng.isDualDirectActiveLocked(ps, tExpired) {
+		t.Fatal("expected dualDirectActive=false after 5m latch expires with persistently excessive secondary RTT")
+	}
+}
+
+func TestRelaySelectorSkipsRelayedOrLargeFailedFirstHop(t *testing.T) {
+	eng := newGossipTestEngine(t, 249)
+	eng.cfg.AllowRelay = true
+	now := time.Now().Truncate(time.Second)
+
+	target := makeTestKey(250)
+	relayBad := makeTestKey(251)  // e.g. s500: low raw RTT (16ms), but own linkMode=="relay"
+	relayGood := makeTestKey(252) // e.g. ali: slightly higher RTT (45ms), healthy direct-tls
+
+	sessBad := &crypto.TransportSession{RemotePub: relayBad, CreatedAt: now, IsPQFull: true}
+	sessGood := &crypto.TransportSession{RemotePub: relayGood, CreatedAt: now, IsPQFull: true}
+
+	psBad := &peerState{
+		pubKey:         relayBad,
+		ip:             "192.168.37.2",
+		linkMode:       "relay", // already fell back to relay itself!
+		directSession:  &activeSession{sess: sessBad, remoteAddr: &net.UDPAddr{IP: net.ParseIP("180.173.121.243"), Port: 51831}, isDirect: true, lastUsed: now},
+		lastDirectPong: now,
+		directRTTMs:    16,
+	}
+	psGood := &peerState{
+		pubKey:         relayGood,
+		ip:             "192.168.37.9",
+		linkMode:       "direct-tls",
+		directSession:  &activeSession{sess: sessGood, tlsChannelID: "out:59.110.138.44:443", isDirect: true, lastUsed: now},
+		lastDirectPong: now,
+		directRTTMs:    45,
+	}
+	psTarget := &peerState{
+		pubKey: target,
+		ip:     "192.168.37.21",
+		relayCandidates: map[crypto.Key]relayCandidate{
+			relayBad:  {rttMs: 1, lastSeen: now},
+			relayGood: {rttMs: 30, lastSeen: now},
+		},
+	}
+	eng.peers[relayBad] = psBad
+	eng.peers[relayGood] = psGood
+	eng.peers[target] = psTarget
+
+	// 1. selectBestRelayPathWithLossLocked must skip relayBad (linkMode=="relay") and pick relayGood.
+	path, _, _, _ := eng.selectBestRelayPathWithLossLocked(target, now)
+	if len(path) != 1 || path[0] != relayGood {
+		t.Fatalf("expected relayGood (%s) when relayBad is in relay mode, got %v", relayGood.Short(), path)
+	}
+	if eng.isRelayPathHealthyLocked(target, []crypto.Key{relayBad}, now) {
+		t.Fatal("expected isRelayPathHealthyLocked=false for first-hop peer whose own linkMode==relay")
+	}
+
+	// 2. Local LSA must NOT advertise relayBad as a direct relay edge while linkMode=="relay".
+	lsa := eng.refreshLocalLSALocked(now, true)
+	for _, ed := range lsa.edges {
+		if ed.peerPub == relayBad {
+			t.Fatal("local LSA must not advertise direct edge to peer whose own linkMode==relay")
+		}
+	}
+
+	// 3. Even if linkMode is "direct-nat", large-MTU probe failure must still disqualify relayBad.
+	psBad.linkMode = "direct-nat"
+	psBad.directLargeFailStreak = largeProbeFailThreshold
+	path2, _, _, _ := eng.selectBestRelayPathWithLossLocked(target, now)
+	if len(path2) != 1 || path2[0] != relayGood {
+		t.Fatalf("expected relayGood when relayBad has large-MTU probe failures, got %v", path2)
+	}
+	if eng.isRelayPathHealthyLocked(target, []crypto.Key{relayBad}, now) {
+		t.Fatal("expected isRelayPathHealthyLocked=false for first-hop peer with large-MTU failures")
+	}
+
+	// 4. Once relayBad recovers to healthy direct-nat with large probes passing, its lower RTT wins again.
+	psBad.directLargeFailStreak = 0
+	path3, _, _, _ := eng.selectBestRelayPathWithLossLocked(target, now)
+	if len(path3) != 1 || path3[0] != relayBad {
+		t.Fatalf("expected recovered healthy relayBad to be selected again, got %v", path3)
+	}
+}
