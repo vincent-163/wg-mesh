@@ -210,9 +210,8 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 		e.selfWGSymmetricNAT = false
 	}
 	if reason == "local-iface-changed" || reason == "uplink-recovered" {
-		// Clear coexisting egress memory after an explicit interface switch or outage so returning
-		// to a previously used Wi-Fi/cellular IP still triggers a clean public-IP transition.
-		e.recentObservedPubIPs = make(map[string]time.Time)
+		// Clear observed multi-IP cache after an explicit local interface switch or total outage.
+		e.observedPublicIPs = make(map[string]time.Time)
 	}
 
 	for _, ps := range e.peers {

@@ -649,12 +649,20 @@ func TestStrayNonPrimaryUDPDoesNotTriggerPublicIPChangeOnActiveTLS(t *testing.T)
 		t.Fatalf("observedEndpoint poisoned by stray UDP packet: got %q, want 180.173.121.243:51831", obsAfterStray)
 	}
 
-	// Genuine ObservedAddress change over the active TLS channel MUST still trigger rotation!
+	// A second ObservedAddress over the active TLS channel is also accepted as a coexisting public IP
+	// (no public-ip-changed teardown or WG ListenPort rotation) while refreshing observedEndpoint.
 	node.handleControlMsgOn(tokyoPub, tokyoPQID, nil, tlsChan, crypto.Key{}, &ControlMsg{
 		Type:            MsgRegisterAck,
 		ObservedAddress: "203.0.113.99:51831",
 	})
-	waitUntil(t, 5*time.Second, "genuine TLS ObservedAddress change rotates WG ListenPort", func() bool {
-		return node.Status().WGPortRotations == 1
-	})
+	time.Sleep(100 * time.Millisecond)
+	if node.Status().WGPortRotations != 0 {
+		t.Fatalf("TLS ObservedAddress update must not trigger public-ip-changed rotation, got %d", node.Status().WGPortRotations)
+	}
+	node.mu.Lock()
+	obsAfterTLS := node.observedEndpoint
+	node.mu.Unlock()
+	if obsAfterTLS != "203.0.113.99:51831" {
+		t.Fatalf("expected observedEndpoint updated from active TLS path, got %q", obsAfterTLS)
+	}
 }

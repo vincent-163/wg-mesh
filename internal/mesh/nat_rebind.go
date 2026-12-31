@@ -691,8 +691,7 @@ func (e *Engine) promoteCanaryUDPConn(
 	e.blackholeSince = time.Time{}
 	e.observedEndpoint = ""
 	e.observedEndpointAt = time.Time{}
-	e.observedPublicIPByPeer = make(map[crypto.Key]observedWGEPEntry)
-	e.recentObservedPubIPs = make(map[string]time.Time)
+	e.observedPublicIPs = make(map[string]time.Time)
 	e.selfEndpoints = map[string]bool{
 		fmt.Sprintf("127.0.0.1:%d", newPort): true,
 	}

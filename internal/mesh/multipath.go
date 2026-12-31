@@ -12,19 +12,31 @@ import (
 
 const (
 	// Controlled per-peer direct transport redundancy caps:
-	// allow up to 2 simultaneous UDP direct paths + 2 simultaneous REALITY-PSK TLS channels per peer.
-	defaultMaxDirectUDPPaths = 2
+	// allow up to 4 simultaneous UDP direct paths (supporting multi-public-IP / dual-WAN /
+	// transparent forwarder paths alongside LAN) + 2 simultaneous REALITY-PSK TLS channels per peer.
+	defaultMaxDirectUDPPaths = 4
 	defaultMaxDirectTLSPaths = 2
 
 	// Graduation thresholds before a new path is considered proven and eligible to evict old unstable paths:
 	// must continuously transfer >= 32 KiB across >= 16 packets/probes AND survive >= 30s without errors.
-	defaultPathMinProvenBytes    = 32 * 1024
-	defaultPathMinProvenPkts     = 16
-	defaultPathMinSurvivalAge    = 30 * time.Second
+	defaultPathMinProvenBytes      = 32 * 1024
+	defaultPathMinProvenPkts       = 16
+	defaultPathMinSurvivalAge      = 30 * time.Second
 	defaultUnstablePathMaxRetain   = 3 * time.Minute
 	defaultRedundantDialInterval   = 20 * time.Second
 	dualTransportInstabilityWindow = 30 * time.Minute
 	dualPathMinViableWeightRatio   = 0.05 // exclude paths >20x worse than best in per-packet SWRR
+
+	// High-latency route auto-ignore thresholds relative to a healthy lower-latency reference path:
+	// a route with RTT >= 350ms is automatically ignored for data traffic / SWRR / primary promotion /
+	// standby rekey whenever another healthy path is much faster (at least +150ms delta, >=1.5x
+	// effective cost, and either >=2x raw RTT or >=400ms absolute RTT). If all fast paths die or
+	// degrade severely, the slower path automatically becomes eligible as fallback!
+	highLatencyMinRTTMs       = 350
+	highLatencyAbsDeltaMs     = 150
+	highLatencyRelRatio       = 2
+	highLatencyHighAbsFloorMs = 400
+	highLatencyStandbyProbe   = 30 * time.Second
 )
 
 // directPath tracks one live direct transport connection (either UDP or REALITY-PSK TLS)
@@ -371,18 +383,28 @@ func (e *Engine) enforcePerTransportCapLocked(ps *peerState, transport string, k
 	}
 
 	// Sort candidates so worst/most-expendable paths come FIRST:
-	// dead > unstable > un-proven > oldest, never evicting keepKey or active primary if avoidable.
+	// dead > excessively high latency > unstable > unproven > higher effective cost > oldest.
+	// Protect active primary and LAN paths, and never let an unproven/excessive newcomer evict
+	// a proven low-latency path when cap is reached.
+	bestRef := e.bestHealthyDirectRefLocked(ps, now)
 	sort.Slice(same, func(i, j int) bool {
 		a, b := same[i], same[j]
-		aProt := a.key == keepKey || a.key == primaryKey
-		bProt := b.key == keepKey || b.key == primaryKey
-		if aProt != bProt {
-			return !aProt
+		aLAN := a.transport == "udp" && a.remoteAddr != nil && e.isPrivateLANIP(a.remoteAddr.IP)
+		bLAN := b.transport == "udp" && b.remoteAddr != nil && e.isPrivateLANIP(b.remoteAddr.IP)
+		aPrim := a.key == primaryKey || aLAN
+		bPrim := b.key == primaryKey || bLAN
+		if aPrim != bPrim {
+			return !aPrim
 		}
 		aAlive := e.isDirectPathAliveLocked(a, now)
 		bAlive := e.isDirectPathAliveLocked(b, now)
 		if aAlive != bAlive {
 			return !aAlive
+		}
+		aExcess := bestRef != nil && a != bestRef && (bestRef.largeOK || !a.largeOK) && e.isPathLatencyExcessiveLocked(a, bestRef)
+		bExcess := bestRef != nil && b != bestRef && (bestRef.largeOK || !b.largeOK) && e.isPathLatencyExcessiveLocked(b, bestRef)
+		if aExcess != bExcess {
+			return aExcess
 		}
 		if a.unstable != b.unstable {
 			return a.unstable
@@ -392,6 +414,18 @@ func (e *Engine) enforcePerTransportCapLocked(ps *peerState, transport string, k
 		if aProv != bProv {
 			return !aProv
 		}
+		if a.key == keepKey || b.key == keepKey {
+			if a.key != b.key {
+				return b.key == keepKey
+			}
+		}
+		if a.rttMs > 0 && b.rttMs > 0 {
+			aEff := effectiveEdgeCostMs(a.rttMs, a.loss.rate())
+			bEff := effectiveEdgeCostMs(b.rttMs, b.loss.rate())
+			if aEff != bEff {
+				return aEff > bEff
+			}
+		}
 		return a.createdAt.Before(b.createdAt)
 	})
 
@@ -399,7 +433,7 @@ func (e *Engine) enforcePerTransportCapLocked(ps *peerState, transport string, k
 	excess := len(same) - capLimit
 	for i := 0; i < excess && i < len(same); i++ {
 		victim := same[i]
-		if victim.key == keepKey {
+		if victim.key == primaryKey {
 			continue
 		}
 		if ch := e.removeDirectPathLocked(ps, victim.key); ch != "" {
@@ -496,23 +530,157 @@ func (e *Engine) recordTransportInstabilityLocked(ps *peerState, transport strin
 	}
 }
 
-// hasAliveDualDirectTransportsLocked reports whether peer ps currently has at least one alive
-// non-LAN UDP direct path AND at least one alive REALITY-PSK TLS direct path in ps.directPaths.
+// isPathLatencyExcessiveLocked reports whether cand's measured latency & effective cost are
+// excessively worse than a healthy lower-latency reference path ref.
+// Used to automatically ignore high-RTT detours (e.g. 500ms forwarders when a 40-180ms path is
+// healthy) while still allowing fast/clean forwarders and emergency fallback when fast paths fail.
+func (e *Engine) isPathLatencyExcessiveLocked(cand, ref *directPath) bool {
+	if cand == nil || ref == nil || cand == ref {
+		return false
+	}
+	if cand.rttMs <= 0 || ref.rttMs <= 0 {
+		return false
+	}
+	if cand.rttMs < highLatencyMinRTTMs || cand.rttMs < ref.rttMs+highLatencyAbsDeltaMs {
+		return false
+	}
+	refEff := effectiveEdgeCostMs(ref.rttMs, ref.loss.rate())
+	candEff := effectiveEdgeCostMs(cand.rttMs, cand.loss.rate())
+	if refEff <= 0 {
+		refEff = ref.rttMs
+	}
+	if candEff <= 0 {
+		candEff = cand.rttMs
+	}
+	if cand.rttMs >= ref.rttMs*highLatencyRelRatio && candEff >= refEff*highLatencyRelRatio {
+		return true
+	}
+	if cand.rttMs >= highLatencyHighAbsFloorMs && candEff*2 >= refEff*3 {
+		return true
+	}
+	return false
+}
+
+// bestHealthyDirectRefLocked returns the lowest-effective-cost healthy measured directPath
+// for peer ps, preferring large-packet-capable (largeOK) paths over non-largeOK ones.
+func (e *Engine) bestHealthyDirectRefLocked(ps *peerState, now time.Time) *directPath {
+	if ps == nil || len(ps.directPaths) == 0 {
+		return nil
+	}
+	var bestLarge, bestAny *directPath
+	var bestLargeEff, bestAnyEff int64
+	for _, dp := range ps.directPaths {
+		if dp == nil || dp.rttMs <= 0 || !e.isDirectPathHealthyLocked(dp, now) {
+			continue
+		}
+		eff := effectiveEdgeCostMs(dp.rttMs, dp.loss.rate())
+		if eff <= 0 {
+			eff = dp.rttMs
+		}
+		if dp.largeOK {
+			if bestLarge == nil || eff < bestLargeEff || (eff == bestLargeEff && dp.rttMs < bestLarge.rttMs) {
+				bestLarge = dp
+				bestLargeEff = eff
+			}
+		} else {
+			if bestAny == nil || eff < bestAnyEff || (eff == bestAnyEff && dp.rttMs < bestAny.rttMs) {
+				bestAny = dp
+				bestAnyEff = eff
+			}
+		}
+	}
+	if bestLarge != nil {
+		return bestLarge
+	}
+	return bestAny
+}
+
+// isDirectPathExcessiveLatencyLocked reports whether dp should be automatically ignored for
+// traffic/SWRR/large-probing/rekey because peer ps already has a much faster healthy path.
+func (e *Engine) isDirectPathExcessiveLatencyLocked(ps *peerState, dp *directPath, now time.Time) bool {
+	if ps == nil || dp == nil || dp.rttMs <= 0 {
+		return false
+	}
+	ref := e.bestHealthyDirectRefLocked(ps, now)
+	if ref == nil || ref == dp {
+		return false
+	}
+	if !ref.largeOK && dp.largeOK {
+		return false
+	}
+	return e.isPathLatencyExcessiveLocked(dp, ref)
+}
+
+// bestNonLANUDPPathLocked returns the best (lowest effective cost, preferring healthy/largeOK)
+// alive non-LAN UDP directPath for peer ps, or nil if none exists.
+func (e *Engine) bestNonLANUDPPathLocked(ps *peerState, now time.Time) *directPath {
+	if ps == nil || len(ps.directPaths) == 0 {
+		return nil
+	}
+	var best *directPath
+	var bestEff int64
+	for _, dp := range ps.directPaths {
+		if dp == nil || dp.transport != "udp" || dp.remoteAddr == nil || e.isPrivateLANIP(dp.remoteAddr.IP) {
+			continue
+		}
+		if !e.isDirectPathAliveLocked(dp, now) {
+			continue
+		}
+		eff := int64(1 << 30)
+		if dp.rttMs > 0 {
+			eff = effectiveEdgeCostMs(dp.rttMs, dp.loss.rate())
+		}
+		if best == nil {
+			best = dp
+			bestEff = eff
+			continue
+		}
+		bestHealthy := e.isDirectPathHealthyLocked(best, now)
+		dpHealthy := e.isDirectPathHealthyLocked(dp, now)
+		if dpHealthy != bestHealthy {
+			if dpHealthy {
+				best = dp
+				bestEff = eff
+			}
+			continue
+		}
+		if dp.largeOK != best.largeOK {
+			if dp.largeOK {
+				best = dp
+				bestEff = eff
+			}
+			continue
+		}
+		if eff < bestEff {
+			best = dp
+			bestEff = eff
+		}
+	}
+	return best
+}
+
+// hasAliveDualDirectTransportsLocked reports whether peer ps currently has at least one viable
+// (non-excessive-latency) non-LAN UDP direct path AND at least one viable REALITY-PSK TLS path,
+// OR >= 2 viable non-LAN UDP paths (multi-public-IP / transparent forwarder coexistence).
 func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time) bool {
 	if ps == nil || len(ps.directPaths) < 2 {
 		return false
 	}
-	hasUDP, hasTLS := false, false
+	bestRef := e.bestHealthyDirectRefLocked(ps, now)
+	udpCount, tlsCount := 0, 0
 	for _, dp := range ps.directPaths {
 		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
 			continue
 		}
-		if dp.transport == "tls" {
-			hasTLS = true
-		} else if dp.remoteAddr != nil && !e.isPrivateLANIP(dp.remoteAddr.IP) {
-			hasUDP = true
+		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
+			continue
 		}
-		if hasUDP && hasTLS {
+		if dp.transport == "tls" {
+			tlsCount++
+		} else if dp.remoteAddr != nil && !e.isPrivateLANIP(dp.remoteAddr.IP) {
+			udpCount++
+		}
+		if (udpCount >= 1 && tlsCount >= 1) || udpCount >= 2 {
 			return true
 		}
 	}
@@ -520,13 +688,14 @@ func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time
 }
 
 // isDualDirectActiveLocked reports whether peer ps should operate in non-exclusive active-active
-// dual-transport mode (both UDP and TLS connected, per-packet RTT/loss scheduling).
-// Enabled whenever a non-LAN peer has both UDP and TLS paths alive and either transport is
-// currently or recently (within 30m) unstable/lossy.
+// multi-path mode (per-packet RTT/loss scheduling across viable UDP+TLS or multi-IP UDP paths).
+// Enabled whenever a non-LAN peer has >=2 viable paths alive and either transport is currently or
+// recently (within 30m) unstable/lossy. Excessively high-latency paths are ignored.
 func (e *Engine) isDualDirectActiveLocked(ps *peerState, now time.Time) bool {
 	if !e.hasAliveDualDirectTransportsLocked(ps, now) {
 		return false
 	}
+	bestRef := e.bestHealthyDirectRefLocked(ps, now)
 	if !ps.udpLastUnstableAt.IsZero() && now.Sub(ps.udpLastUnstableAt) <= dualTransportInstabilityWindow {
 		return true
 	}
@@ -535,6 +704,9 @@ func (e *Engine) isDualDirectActiveLocked(ps *peerState, now time.Time) bool {
 	}
 	for _, dp := range ps.directPaths {
 		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
+			continue
+		}
+		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
 			continue
 		}
 		if dp.unstable || dp.failStreak > 0 || dp.largeFailStreak > 0 ||
@@ -641,14 +813,27 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		}
 	}
 
-	dualDirectActive := e.isDualDirectActiveLocked(ps, now)
+	// Keep ps.wanEndpoint aligned with the best alive non-LAN UDP path so a slower secondary IP
+	// or high-RTT forwarder never shadows a faster direct public IP in gossip or recovery dials.
+	if bestNonLANUDP := e.bestNonLANUDPPathLocked(ps, now); bestNonLANUDP != nil && bestNonLANUDP.remoteAddr != nil {
+		ps.wanEndpoint = bestNonLANUDP.remoteAddr.String()
+	}
 
-	// Select replacement primary if current primary is missing, dead, or unstable.
+	dualDirectActive := e.isDualDirectActiveLocked(ps, now)
+	bestHealthyRef := e.bestHealthyDirectRefLocked(ps, now)
+
+	// Select replacement primary if current primary is missing, dead, unstable, OR has excessively
+	// high latency compared to an already-healthy much faster path in ps.directPaths!
 	// NEVER promote an un-ponged (rttMs == 0) standby path over a still-alive primary!
 	primaryAlive := primary != nil && e.isDirectPathAliveLocked(primary, now)
 	primaryHealthy := primary != nil && e.isDirectPathHealthyLocked(primary, now)
+	primaryExcessiveLatency := primaryHealthy && bestHealthyRef != nil && bestHealthyRef != primary &&
+		(bestHealthyRef.largeOK || !primary.largeOK) &&
+		e.isPathLatencyExcessiveLocked(primary, bestHealthyRef)
 	var candidate *directPath
-	if !primaryHealthy {
+	if primaryExcessiveLatency {
+		candidate = bestHealthyRef
+	} else if !primaryHealthy {
 		if provenBest != nil {
 			candidate = provenBest
 		} else if verifiedHealthyBest != nil {
@@ -849,9 +1034,15 @@ func (e *Engine) isPathBetterLocked(a, b *directPath, now time.Time) bool {
 	if a.largeOK != b.largeOK {
 		return a.largeOK
 	}
-	// Never let a severely congested path (e.g. 4000-5000ms effective cost, >=3x worse) beat a
-	// responsive path solely because it accumulated historical proven bytes long ago.
+	// Never let an excessively high-latency path beat a much faster responsive path solely
+	// because it accumulated historical proven bytes or uses a preferred transport.
 	if a.rttMs > 0 && b.rttMs > 0 {
+		if e.isPathLatencyExcessiveLocked(a, b) {
+			return false
+		}
+		if e.isPathLatencyExcessiveLocked(b, a) {
+			return true
+		}
 		aEff := effectiveEdgeCostMs(a.rttMs, a.loss.rate())
 		bEff := effectiveEdgeCostMs(b.rttMs, b.loss.rate())
 		if aEff >= 1500 && aEff >= bEff*3 {
@@ -979,8 +1170,10 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		tlsFill    float64
 	}
 
-	// Select the best alive UDP path and best alive TLS path (plus track legacy primary).
-	var bestUDP, bestTLS *scoredPath
+	// Select the best viable alive UDP path(s) and best viable alive TLS path, automatically
+	// ignoring paths whose latency is excessively worse than a healthy lower-latency reference path.
+	bestRef := e.bestHealthyDirectRefLocked(ps, now)
+	var bestUDP, secondUDP, bestTLS *scoredPath
 	var anyAlive *scoredPath
 	hasNonMTUBlocked := false
 	for _, dp := range ps.directPaths {
@@ -988,12 +1181,15 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 			continue
 		}
 		w, mtuBlk, fill := e.directPathPacketWeightLocked(dp, pktLen, now)
+		sp := &scoredPath{dp: dp, weight: w, mtuBlocked: mtuBlk, tlsFill: fill}
+		if anyAlive == nil || (!sp.mtuBlocked && anyAlive.mtuBlocked) || (sp.mtuBlocked == anyAlive.mtuBlocked && sp.weight > anyAlive.weight) {
+			anyAlive = sp
+		}
+		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
+			continue
+		}
 		if !mtuBlk {
 			hasNonMTUBlocked = true
-		}
-		sp := &scoredPath{dp: dp, weight: w, mtuBlocked: mtuBlk, tlsFill: fill}
-		if anyAlive == nil || sp.weight > anyAlive.weight {
-			anyAlive = sp
 		}
 		if dp.transport == "tls" {
 			if bestTLS == nil || (!sp.mtuBlocked && bestTLS.mtuBlocked) || (sp.mtuBlocked == bestTLS.mtuBlocked && sp.weight > bestTLS.weight) {
@@ -1001,7 +1197,12 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 			}
 		} else {
 			if bestUDP == nil || (!sp.mtuBlocked && bestUDP.mtuBlocked) || (sp.mtuBlocked == bestUDP.mtuBlocked && sp.weight > bestUDP.weight) {
+				if bestUDP != nil && (secondUDP == nil || (!bestUDP.mtuBlocked && secondUDP.mtuBlocked) || (bestUDP.mtuBlocked == secondUDP.mtuBlocked && bestUDP.weight > secondUDP.weight)) {
+					secondUDP = bestUDP
+				}
 				bestUDP = sp
+			} else if secondUDP == nil || (!sp.mtuBlocked && secondUDP.mtuBlocked) || (sp.mtuBlocked == secondUDP.mtuBlocked && sp.weight > secondUDP.weight) {
+				secondUDP = sp
 			}
 		}
 	}
@@ -1019,18 +1220,26 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		if bestUDP != nil && bestUDP.mtuBlocked {
 			bestUDP = nil
 		}
+		if secondUDP != nil && secondUDP.mtuBlocked {
+			secondUDP = nil
+		}
 		if bestTLS != nil && bestTLS.mtuBlocked {
 			bestTLS = nil
 		}
 	}
 
-	// Collect up to 2 cross-transport candidates (best UDP + best TLS).
+	// Collect up to 2 viable candidates: best UDP + best TLS (cross-transport), or top-2 viable
+	// non-LAN UDP paths (multi-public-IP / fast transparent forwarder coexistence) when TLS is absent.
 	var cands []*scoredPath
 	if bestUDP != nil {
 		cands = append(cands, bestUDP)
 	}
 	if bestTLS != nil {
 		cands = append(cands, bestTLS)
+	} else if bestUDP != nil && secondUDP != nil &&
+		(bestUDP.dp.remoteAddr == nil || !e.isPrivateLANIP(bestUDP.dp.remoteAddr.IP)) &&
+		(secondUDP.dp.remoteAddr == nil || !e.isPrivateLANIP(secondUDP.dp.remoteAddr.IP)) {
+		cands = append(cands, secondUDP)
 	}
 	if len(cands) == 0 {
 		cands = append(cands, anyAlive)
@@ -1044,30 +1253,35 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		return cands[i].dp.key < cands[j].dp.key
 	})
 
-	// 1. WireGuard handshake/cookie packets (1/2/3): send on best path + duplicate on best alternate path.
+	// 1. WireGuard handshake/cookie packets (1/2/3): send on best path + duplicate on best viable alternate path.
 	if isWGHandshake {
 		primary = cands[0].dp
 		if len(cands) > 1 {
 			dupBackup = cands[1].dp
 		} else {
-			// Check for a same-transport healthy standby path for handshake redundancy.
+			// Check for a same-transport healthy non-excessive standby path for handshake redundancy.
 			for _, dp := range ps.directPaths {
-				if dp != nil && dp != primary && e.isDirectPathHealthyLocked(dp, now) {
-					if dupBackup == nil || e.isPathBetterLocked(dp, dupBackup, now) {
-						dupBackup = dp
-					}
+				if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(dp, now) {
+					continue
+				}
+				if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
+					continue
+				}
+				if dupBackup == nil || e.isPathBetterLocked(dp, dupBackup, now) {
+					dupBackup = dp
 				}
 			}
 		}
 		return primary, dupBackup, nil
 	}
 
-	// 2. Active-active dual-transport per-packet SWRR scheduling when both UDP and TLS are alive
-	//    on a non-LAN peer and either path is unstable/lossy or TLS queue is under load!
-	dualSched := len(cands) == 2 &&
-		bestUDP != nil && bestTLS != nil &&
-		(bestUDP.dp.remoteAddr == nil || !e.isPrivateLANIP(bestUDP.dp.remoteAddr.IP)) &&
-		(e.isDualDirectActiveLocked(ps, now) || bestTLS.tlsFill >= 0.75)
+	// 2. Active-active multi-path per-packet SWRR scheduling across viable UDP+TLS (or multi-IP UDP)
+	//    on a non-LAN peer when either path is unstable/lossy or TLS queue is under load!
+	nonLANPair := len(cands) == 2 &&
+		(cands[0].dp.transport == "tls" || cands[0].dp.remoteAddr == nil || !e.isPrivateLANIP(cands[0].dp.remoteAddr.IP)) &&
+		(cands[1].dp.transport == "tls" || cands[1].dp.remoteAddr == nil || !e.isPrivateLANIP(cands[1].dp.remoteAddr.IP))
+	dualSched := nonLANPair &&
+		(e.isDualDirectActiveLocked(ps, now) || (bestTLS != nil && bestTLS.tlsFill >= 0.75))
 
 	if dualSched {
 		maxW := cands[0].weight
@@ -1124,10 +1338,13 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		return primary, dupBackup, spillover
 	}
 
-	// 3. Single-transport or spotless 0%-loss link: keep legacy primary preference when healthy,
-	//    with spillover to alternate alive path and warmup duplication for newly-dialed replacements.
+	// 3. Single-transport or spotless 0%-loss link: keep legacy primary preference when healthy and
+	//    not excessively slower than a healthy alternative, with spillover to alternate viable path
+	//    and warmup duplication only for non-excessive newly-dialed replacements.
 	primaryKey := directPathKeyForSession(ps.directSession)
-	if p := ps.directPaths[primaryKey]; p != nil && e.isDirectPathAliveLocked(p, now) && (!hasNonMTUBlocked || !(pktLen > 1000 && !p.largeOK && p.largeFailStreak >= largeProbeFailThreshold)) {
+	if p := ps.directPaths[primaryKey]; p != nil && e.isDirectPathAliveLocked(p, now) &&
+		!(bestRef != nil && p != bestRef && (bestRef.largeOK || !p.largeOK) && e.isPathLatencyExcessiveLocked(p, bestRef)) &&
+		(!hasNonMTUBlocked || !(pktLen > 1000 && !p.largeOK && p.largeFailStreak >= largeProbeFailThreshold)) {
 		primary = p
 	} else {
 		primary = cands[0].dp
@@ -1141,6 +1358,9 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 	primaryDegraded := primary.unstable || primary.failStreak > 0 || primary.largeFailStreak > 0
 	for _, dp := range ps.directPaths {
 		if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(dp, now) {
+			continue
+		}
+		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
 			continue
 		}
 		needsWarmup := !dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge) &&

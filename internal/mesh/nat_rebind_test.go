@@ -441,7 +441,7 @@ func TestPublicAndStaticPortNodesNeverAutoRebind(t *testing.T) {
 	}
 }
 
-func TestPublicIPChangeRotatesWGListenPortAndClearsStaleWGEP(t *testing.T) {
+func TestMultipleObservedPublicIPsDoNotTriggerTeardownOrWGRotation(t *testing.T) {
 	psk, err := crypto.GeneratePSK()
 	if err != nil {
 		t.Fatal(err)
@@ -467,50 +467,29 @@ func TestPublicIPChangeRotatesWGListenPortAndClearsStaleWGEP(t *testing.T) {
 	_, peerPQID, _ := crypto.GenerateKeyPair()
 	wanSrc := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 46), Port: 51821}
 
-	// First ObservedAddress establishes baseline public IP (no rotation yet).
+	// First ObservedAddress establishes baseline public IP (no rotation).
 	node.handleControlMsg(peerPub, peerPQID, wanSrc, crypto.Key{}, &ControlMsg{
 		Type:            MsgRegisterAck,
 		ObservedAddress: "203.0.113.41:51821",
 	})
-	node.mu.Lock()
-	node.recordSelfObservedWGEPLocked(peerPub, "203.0.113.41:51820")
-	node.mu.Unlock()
-
-	if node.wgMgr.ListenPort() != 58950 || node.Status().WGPortRotations != 0 {
-		t.Fatalf("initial ObservedAddress must not trigger rotation: port=%d rot=%d",
-			node.wgMgr.ListenPort(), node.Status().WGPortRotations)
-	}
-
-	// Same public IP with different NAT port does NOT trigger WG ListenPort rotation.
-	node.handleControlMsg(peerPub, peerPQID, wanSrc, crypto.Key{}, &ControlMsg{
-		Type:            MsgRegisterAck,
-		ObservedAddress: "203.0.113.41:44444",
-	})
-	time.Sleep(80 * time.Millisecond)
-	if node.Status().WGPortRotations != 0 {
-		t.Fatalf("same-IP NAT port change should not trigger WG rotation, got %d", node.Status().WGPortRotations)
-	}
-
-	// Public egress IP drifts (203.0.113.41 -> 192.0.2.33) -> MUST rotate WG ListenPort & clear stale selfObservedWGEP!
+	// Second distinct public IP from the same peer (e.g. dual-WAN, CGNAT, or transparent UDP forwarder)
+	// MUST be recorded cleanly in observedPublicIPs WITHOUT triggering public-ip-changed teardown or WG rotation!
 	node.handleControlMsg(peerPub, peerPQID, wanSrc, crypto.Key{}, &ControlMsg{
 		Type:            MsgRegisterAck,
 		ObservedAddress: "192.0.2.33:45123",
 	})
+	time.Sleep(100 * time.Millisecond)
 
-	waitUntil(t, 5*time.Second, "WG ListenPort rotates on public IP drift", func() bool {
-		return node.Status().WGPortRotations == 1 && node.wgMgr.ListenPort() != 58950
-	})
-
-	newWGPort := node.wgMgr.ListenPort()
-	if node.relays.LocalWGPort() != newWGPort {
-		t.Fatalf("RelayProxyManager localWGPort=%d want %d", node.relays.LocalWGPort(), newWGPort)
+	if node.wgMgr.ListenPort() != 58950 || node.Status().WGPortRotations != 0 {
+		t.Fatalf("multi-public-IP ObservedAddress must NOT rotate WG ListenPort: port=%d rot=%d",
+			node.wgMgr.ListenPort(), node.Status().WGPortRotations)
 	}
 	node.mu.Lock()
-	staleWGEP := node.selfObservedWGEP
-	staleCount := len(node.selfObservedWGEPs)
+	_, hasIP1 := node.observedPublicIPs["203.0.113.41"]
+	_, hasIP2 := node.observedPublicIPs["192.0.2.33"]
 	node.mu.Unlock()
-	if staleWGEP != "" || staleCount != 0 {
-		t.Fatalf("expected stale selfObservedWGEP cleared on IP drift, got ep=%q count=%d", staleWGEP, staleCount)
+	if !hasIP1 || !hasIP2 {
+		t.Fatalf("expected both observed public IPs recorded, got ip1=%v ip2=%v", hasIP1, hasIP2)
 	}
 }
 
@@ -568,14 +547,23 @@ func TestMultiEgressPolicyRoutingDoesNotRotateWGListenPort(t *testing.T) {
 			node.wgMgr.ListenPort(), node.Status().WGPortRotations)
 	}
 
-	// True egress IP drift to a brand-new unseen public IP MUST still rotate WG ListenPort once!
+	// A 3rd observed public IP (multi-WAN / CGNAT / transparent forwarder) ALSO must NOT trigger
+	// public-ip-changed teardown or WG ListenPort rotation!
 	node.handleControlMsg(peerDomestic, pqDomestic, srcDomestic, crypto.Key{}, &ControlMsg{
 		Type:            MsgRegisterAck,
 		ObservedAddress: "192.0.2.88:41234",
 	})
-	waitUntil(t, 5*time.Second, "WG ListenPort rotates on genuinely new egress IP", func() bool {
-		return node.Status().WGPortRotations == 1 && node.wgMgr.ListenPort() != 58960
-	})
+	time.Sleep(80 * time.Millisecond)
+	if node.wgMgr.ListenPort() != 58960 || node.Status().WGPortRotations != 0 {
+		t.Fatalf("additional observed public IP must NOT rotate WG ListenPort, got port=%d rotations=%d",
+			node.wgMgr.ListenPort(), node.Status().WGPortRotations)
+	}
+	node.mu.Lock()
+	cntIPs := len(node.observedPublicIPs)
+	node.mu.Unlock()
+	if cntIPs != 3 {
+		t.Fatalf("expected 3 coexisting observed public IPs, got %d", cntIPs)
+	}
 }
 
 func TestRelayProxyManagerDynamicLocalWGPort(t *testing.T) {

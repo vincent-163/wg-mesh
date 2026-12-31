@@ -60,7 +60,6 @@ type ControlMsg struct {
 	OwnerPubKey        string   `json:"owner_pubkey,omitempty"`
 	OccupiedIPs        []string `json:"occupied_ips,omitempty"`
 	ObservedAddress    string   `json:"observed_address,omitempty"`     // STUN-like observed ip:ctrl_port of receiver
-	SelfPublicIP       string   `json:"self_public_ip,omitempty"`       // sender's authenticated/consensus public IPv4 (MITM/proxy defense)
 	ObservedWGEndpoint string   `json:"observed_wg_endpoint,omitempty"` // observed public ip:wg_port from kernel `wg show` (for 1-layer Cone NAT punching!)
 	WGSymmetricNAT      bool     `json:"wg_symmetric_nat,omitempty"`      // true if sender's :51820 NAT port varies per destination
 	RawWGCap            bool     `json:"raw_wg_cap,omitempty"`            // supports authenticated 1-layer zero-double-crypto raw WG mux/relay (0x0A/0x0B/0x0C)
