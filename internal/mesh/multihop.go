@@ -12,6 +12,7 @@ import (
 
 const (
 	lsaTTL                  = 90 * time.Second
+	lsaHeartbeatInterval    = 35 * time.Second
 	maxLSANodes             = 128
 	maxLSAEdges             = 32
 	multiHopCostMs          = 15
@@ -176,6 +177,72 @@ func (e *Engine) refreshLocalLSALocked(now time.Time, bumpSeq bool) *storedLSA {
 	return lsa
 }
 
+// lsaChangedSignificantly reports whether our newly computed local LSA differs meaningfully
+// from the previously published LSA (topology change, NAT/relay flag change, >=max(15ms,20%)
+// RTT shift, or >=2% loss shift). Used to avoid gratuitous O(N^3) LSA re-flooding every 10s
+// when the mesh is steady while still pushing real changes within one gossip tick.
+func lsaChangedSignificantly(prev, next *storedLSA) bool {
+	if prev == nil || next == nil {
+		return true
+	}
+	if prev.allowRelay != next.allowRelay || prev.multiHopCap != next.multiHopCap || prev.behindNAT != next.behindNAT {
+		return true
+	}
+	if len(prev.edges) != len(next.edges) {
+		return true
+	}
+	prevMap := make(map[crypto.Key]storedLSAEdge, len(prev.edges))
+	for _, ed := range prev.edges {
+		prevMap[ed.peerPub] = ed
+	}
+	for _, ed := range next.edges {
+		pe, ok := prevMap[ed.peerPub]
+		if !ok || pe.nat != ed.nat {
+			return true
+		}
+		rttDiff := ed.rttMs - pe.rttMs
+		if rttDiff < 0 {
+			rttDiff = -rttDiff
+		}
+		rttThresh := pe.rttMs / 5
+		if rttThresh < 15 {
+			rttThresh = 15
+		}
+		if rttDiff >= rttThresh {
+			return true
+		}
+		lossDiff := int(ed.lossBP) - int(pe.lossBP)
+		if lossDiff < 0 {
+			lossDiff = -lossDiff
+		}
+		if lossDiff >= 200 { // >= 2.00%
+			return true
+		}
+	}
+	return false
+}
+
+// refreshLocalLSASmartLocked refreshes our local LSA and bumps e.lsaSeq ONLY when topology/metrics
+// changed meaningfully or the heartbeat interval (35s, well inside lsaTTL=90s) has elapsed.
+func (e *Engine) refreshLocalLSASmartLocked(now time.Time) *storedLSA {
+	selfPub := e.wgMgr.PublicKey()
+	var prev *storedLSA
+	if e.lsas != nil {
+		prev = e.lsas[selfPub]
+	}
+	if prev == nil || e.lsaSeq == 0 || now.Sub(prev.receivedAt) >= lsaHeartbeatInterval {
+		return e.refreshLocalLSALocked(now, true)
+	}
+	// Compute candidate without bumping e.lsaSeq first.
+	cand := e.refreshLocalLSALocked(now, false)
+	if lsaChangedSignificantly(prev, cand) {
+		return e.refreshLocalLSALocked(now, true)
+	}
+	// Keep previous published LSA (preserving its receivedAt so the 35s heartbeat timer stays accurate).
+	e.lsas[selfPub] = prev
+	return prev
+}
+
 // ingestLSAsLocked merges received LSAs from an authenticated peer into e.lsas (legacy wrapper without sender pubkey).
 func (e *Engine) ingestLSAsLocked(incoming []NodeLSA, now time.Time) {
 	e.ingestLSAsFromLocked(crypto.Key{}, incoming, now)
@@ -297,14 +364,42 @@ func (e *Engine) ingestLSAsFromLocked(fromPub crypto.Key, incoming []NodeLSA, no
 	}
 }
 
-// buildLSABatchesLocked builds MTU-safe MsgPeerExchange packets carrying fresh LSAs
-// (each packet stays well below ~1000 bytes JSON).
+// buildLSABatchesLocked builds MTU-safe MsgPeerExchange packets carrying all fresh LSAs
+// (each packet stays well below ~1000 bytes JSON). Used on initial peer handshake and tests.
 func (e *Engine) buildLSABatchesLocked(now time.Time) []*ControlMsg {
 	e.refreshLocalLSALocked(now, true)
+	return e.buildLSABatchesFilteredLocked(crypto.Key{}, nil, now, true)
+}
+
+// buildLSABatchesForPeerLocked builds MTU-safe delta MsgPeerExchange packets for a specific peer:
+//  - Split-horizon: never echoes peerPub's own LSA back to peerPub.
+//  - Delta flooding: when fullSync==false, only includes LSAs whose Seq differs from ps.sentLSASeq[origin].
+//  - Smart self-LSA refresh: only bumps local LSA seq on meaningful change or 35s heartbeat (< lsaTTL/2).
+func (e *Engine) buildLSABatchesForPeerLocked(peerPub crypto.Key, ps *peerState, now time.Time, fullSync bool) []*ControlMsg {
+	e.refreshLocalLSASmartLocked(now)
+	return e.buildLSABatchesFilteredLocked(peerPub, ps, now, fullSync)
+}
+
+func (e *Engine) buildLSABatchesFilteredLocked(peerPub crypto.Key, ps *peerState, now time.Time, fullSync bool) []*ControlMsg {
+	if ps != nil && ps.sentLSASeq == nil {
+		ps.sentLSASeq = make(map[crypto.Key]uint64, len(e.lsas))
+	}
 	wireLSAs := make([]NodeLSA, 0, len(e.lsas))
 	for _, lsa := range e.lsas {
 		if lsa == nil || now.Sub(lsa.receivedAt) > lsaTTL {
 			continue
+		}
+		// Split-horizon: never echo a peer's own LSA right back to it.
+		if !peerPub.IsZero() && lsa.originPub == peerPub {
+			continue
+		}
+		if !fullSync && ps != nil && ps.sentLSASeq != nil {
+			if lastSeq, ok := ps.sentLSASeq[lsa.originPub]; ok && lastSeq == lsa.seq {
+				continue
+			}
+		}
+		if ps != nil && ps.sentLSASeq != nil {
+			ps.sentLSASeq[lsa.originPub] = lsa.seq
 		}
 		wEdges := make([]LSAEdge, 0, len(lsa.edges))
 		for _, ed := range lsa.edges {
@@ -327,6 +422,14 @@ func (e *Engine) buildLSABatchesLocked(now time.Time) []*ControlMsg {
 			BehindNAT:   lsa.behindNAT,
 			Edges:       wEdges,
 		})
+	}
+	// Prune stale origins from ps.sentLSASeq so memory stays bounded.
+	if ps != nil && len(ps.sentLSASeq) > len(e.lsas)+8 {
+		for origin := range ps.sentLSASeq {
+			if _, ok := e.lsas[origin]; !ok {
+				delete(ps.sentLSASeq, origin)
+			}
+		}
 	}
 	if len(wireLSAs) == 0 {
 		return nil

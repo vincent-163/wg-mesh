@@ -222,8 +222,10 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 			ps.directWGFailedUntil = time.Time{}
 			ps.directWGFailedAt = time.Time{}
 			ps.directWGStallCount = 0
+			ps.peerDirectNATBackoffCount = 0
 			ps.udpLastUnstableAt = time.Time{}
 			ps.tlsLastUnstableAt = time.Time{}
+			ps.dualDirectLatchUntil = time.Time{}
 		}
 		ps.directTLSFailedUntil = time.Time{}
 		ps.directUDPFailedUntil = time.Time{}

@@ -375,10 +375,11 @@ type peerState struct {
 	dataPlaneInitRx         uint64
 	dataPlaneInitTx         uint64
 	dataPlaneInitHS         time.Time
-	directWGFailedAt        time.Time
-	directWGFailedUntil     time.Time
-	directWGStallCount      int
-	lastTLSWGStall          time.Time
+	directWGFailedAt          time.Time
+	directWGFailedUntil       time.Time
+	directWGStallCount        int
+	peerDirectNATBackoffCount int
+	lastTLSWGStall            time.Time
 	directTLSFailedUntil    time.Time
 	directUDPFailedUntil    time.Time
 	tlsEndpointSeen       map[string]time.Time
@@ -402,6 +403,9 @@ type peerState struct {
 	directReclaimNotBefore   time.Time
 	udpLastUnstableAt        time.Time
 	tlsLastUnstableAt        time.Time
+	dualDirectLatchUntil     time.Time
+	sentLSASeq               map[crypto.Key]uint64
+	sentPeerListVer          uint64
 	relayInitRx         uint64
 	relayInitTx         uint64
 	relayInitHS         time.Time
@@ -497,6 +501,8 @@ type Engine struct {
 	seenEph            map[crypto.Key]time.Time
 	lastHandshakeTS    map[crypto.Key][crypto.TAI64NSize]byte // per-peer strictly monotonic TAI64N replay defense
 	pingSeq            atomic.Uint64
+	gossipTick         atomic.Uint64
+	peerListVer        atomic.Uint64
 
 	// Global token bucket for external DHT/Tracker discovery dials (isolated from hsCh!)
 	discRateTokens float64
@@ -2876,6 +2882,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 				// Clear stale/polluted historical RTT (e.g. 3000-10000ms cellular outage spikes) so
 				// fresh direct sessions immediately adopt real measured RTT and exit relay promptly!
 				ps.directRTTMs = 0
+				ps.sentLSASeq = nil
 				if newDP != nil {
 					newDP.rttMs = 0
 				}
@@ -2955,6 +2962,7 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 					ps.lanBehindNAT = uint16(src.Port) != ps.remoteCtrlPort
 				}
 				ps.directWGFailedUntil = time.Time{}
+				ps.peerDirectNATBackoffCount = 0
 				if e.localNativeWGBlocked || ps.nativeWGUnavailable {
 					if ps.ip != "" && !e.cfg.DisableDirect {
 						rehintDirectNAT = true
@@ -3276,16 +3284,13 @@ func (e *Engine) handleTransportFrameOn(fromPub crypto.Key, fromPQID crypto.Key,
 		allowFromRelay := e.allowDirectNATFromRelayLocked(ps, now)
 		if !blockLANDowngrade && allowFromRelay {
 			if ps.linkMode != "direct-nat" {
+				prevMode := ps.linkMode
 				ps.linkMode = "direct-nat"
 				ps.activeRelay = crypto.Key{}
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
 				e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
-				// Flat short cooldown so peer can rotate back promptly once native WG recovers (no exponential delay).
-				if now.Add(directWGBackoffDuration).After(ps.directWGFailedUntil) {
-					ps.directWGFailedAt = now
-					ps.directWGFailedUntil = now.Add(directWGBackoffDuration)
-				}
+				e.recordPeerDirectNATBackoffLocked(ps, prevMode, now)
 				switchedToDirectNAT = true
 			}
 			if err == nil && localProxyEP != "" {
@@ -3646,6 +3651,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		}
 
 		if changed {
+			e.peerListVer.Add(1)
 			log.Printf("[registry] REGISTERED peer=%s host=%s ip=%s direct_ep=%s (via_relay=%v)",
 				fromPub.Short(), msg.Hostname, msg.IP, directWGEP, !viaRelay.IsZero())
 			e.triggerWGSync()
@@ -3975,10 +3981,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 						ps.lastLinkSwitch = now
 						ps.linkSwitchCount++
 						e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
-						if now.Add(directWGBackoffDuration).After(ps.directWGFailedUntil) {
-							ps.directWGFailedAt = now
-							ps.directWGFailedUntil = now.Add(directWGBackoffDuration)
-						}
+						e.recordPeerDirectNATBackoffLocked(ps, prevMode, now)
 						switched = true
 						if err == nil && localProxyEP != "" {
 							log.Printf("[link] peer=%s (%s) SWITCH %s -> direct-nat (endpoint=%s, reason=peer_link_hint)",
@@ -4548,9 +4551,9 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 	}
 }
 
-// buildPeerExchangeBatches splits Gossip PeerExchange into MTU-safe batches (<=3 peers per datagram,
-// ~900-1050 B encrypted) plus compact LSA batches for multi-hop Dijkstra relay routing!
-func (e *Engine) buildPeerExchangeBatches(src *net.UDPAddr) []*ControlMsg {
+// buildPeerExchangePeerBatches splits Gossip PeerExchange Peers (without LSAs) into MTU-safe batches
+// (<=2 peers per datagram, ~900-1050 B encrypted).
+func (e *Engine) buildPeerExchangePeerBatches(src *net.UDPAddr) []*ControlMsg {
 	full := e.buildPeerExchangeMsg(src)
 	const maxPeersPerPacket = 2
 	var out []*ControlMsg
@@ -4573,6 +4576,13 @@ func (e *Engine) buildPeerExchangeBatches(src *net.UDPAddr) []*ControlMsg {
 			out = append(out, batch)
 		}
 	}
+	return out
+}
+
+// buildPeerExchangeBatches splits Gossip PeerExchange into MTU-safe batches (<=2 peers per datagram,
+// ~900-1050 B encrypted) plus compact LSA batches for multi-hop Dijkstra relay routing!
+func (e *Engine) buildPeerExchangeBatches(src *net.UDPAddr) []*ControlMsg {
+	out := e.buildPeerExchangePeerBatches(src)
 	e.mu.Lock()
 	lsaBatches := e.buildLSABatchesLocked(time.Now())
 	e.mu.Unlock()
@@ -5828,6 +5838,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			ps.directWGFailedUntil = time.Time{}
 			ps.directWGFailedAt = time.Time{}
 			ps.directWGStallCount = 0
+			ps.peerDirectNATBackoffCount = 0
 		}
 
 		// When both sides are behind NAT without a verified Cone NAT :51820 mapping, native :51820 cannot be reached directly.
@@ -6912,14 +6923,77 @@ func (e *Engine) gossipAndReconnect() {
 		}
 		return
 	}
-	pxBatches := e.buildPeerExchangeBatches(nil)
+	// Staggered delta gossip:
+	// - Full GossipPeer list + REGISTER are sent every 30s per peer (3x inside relayCandidates 90s TTL),
+	//   staggered across 3 phases so only ~1/3 of peers receive peer lists on any 10s tick.
+	// - LSAs are flooded as deltas (only changed seqs, split-horizon omitting peer's own LSA) on every
+	//   10s tick, with a staggered 60s full-LSA safety resync (1/6 of peers per tick, < lsaTTL=90s).
+	// This eliminates the O(N^3) ~24KB x N synchronized 10s control microburst that saturated low-bandwidth
+	// relay hubs (e.g. 3Mbps ali ECS) while keeping failure/topology convergence within 10s.
+	tick := e.gossipTick.Add(1)
+	curPeerListVer := e.peerListVer.Load()
+	nowG := time.Now()
+	var pxPeerBatches []*ControlMsg
+	hasLocalIP := e.LocalIP().IsValid()
 	for _, pk := range pubs {
-		for _, pxMsg := range pxBatches {
-			e.sendControlToPeer(pk, pxMsg)
+		phase := uint64(pk[0])
+		e.mu.Lock()
+		ps := e.peers[pk]
+		if ps == nil {
+			e.mu.Unlock()
+			continue
 		}
-		if e.LocalIP().IsValid() {
-			e.sendControlToPeer(pk, regMsg)
+		firstSync := ps.sentLSASeq == nil
+		peerDue := firstSync || ps.sentPeerListVer != curPeerListVer || (tick%3 == phase%3)
+		if peerDue {
+			ps.sentPeerListVer = curPeerListVer
 		}
+		lsaFullSync := firstSync || (tick%6 == phase%6)
+		lsaBatches := e.buildLSABatchesForPeerLocked(pk, ps, nowG, lsaFullSync)
+		e.mu.Unlock()
+
+		if peerDue {
+			if pxPeerBatches == nil {
+				pxPeerBatches = e.buildPeerExchangePeerBatches(nil)
+			}
+			for _, pxMsg := range pxPeerBatches {
+				e.sendControlToPeer(pk, pxMsg)
+			}
+			if hasLocalIP {
+				e.sendControlToPeer(pk, regMsg)
+			}
+		}
+		for _, lsaMsg := range lsaBatches {
+			e.sendControlToPeer(pk, lsaMsg)
+		}
+	}
+}
+
+// recordPeerDirectNATBackoffLocked applies escalating native-WG backoff (2m -> 5m -> 10m -> 20m)
+// when a peer repeatedly forces us out of native "direct" into "direct-nat" via FrameDirectWG or
+// MsgLinkHint (e.g. peer behind strict/symmetric NAT). Resets immediately if native WG ever proves
+// a fresh handshake or on egress network change.
+func (e *Engine) recordPeerDirectNATBackoffLocked(ps *peerState, prevMode string, now time.Time) {
+	if ps == nil {
+		return
+	}
+	backoff := directWGBackoffDuration
+	if prevMode == "direct" {
+		ps.peerDirectNATBackoffCount++
+		switch ps.peerDirectNATBackoffCount {
+		case 1:
+			backoff = directWGBackoffDuration // 2m
+		case 2:
+			backoff = 5 * time.Minute
+		case 3:
+			backoff = 10 * time.Minute
+		default:
+			backoff = 20 * time.Minute
+		}
+	}
+	if now.Add(backoff).After(ps.directWGFailedUntil) {
+		ps.directWGFailedAt = now
+		ps.directWGFailedUntil = now.Add(backoff)
 	}
 }
 

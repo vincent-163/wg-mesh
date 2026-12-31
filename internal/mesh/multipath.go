@@ -706,30 +706,43 @@ func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time
 // multi-path mode (per-packet RTT/loss scheduling across viable UDP+TLS or multi-IP UDP paths).
 // Enabled whenever a non-LAN peer has >=2 viable paths alive and either transport is currently or
 // recently (within 30m) unstable/lossy. Excessively high-latency paths are ignored.
+// Applies a 5-minute hysteresis latch once engaged so fast-window EWMA loss hovering near
+// lossNoiseFloor cannot bounce linkMode between direct-nat and direct every ~15s.
 func (e *Engine) isDualDirectActiveLocked(ps *peerState, now time.Time) bool {
 	if !e.hasAliveDualDirectTransportsLocked(ps, now) {
 		return false
 	}
 	bestRef := e.bestHealthyDirectRefLocked(ps, now)
+	engaged := false
 	if !ps.udpLastUnstableAt.IsZero() && now.Sub(ps.udpLastUnstableAt) <= dualTransportInstabilityWindow {
+		engaged = true
+	}
+	if !engaged && !ps.tlsLastUnstableAt.IsZero() && now.Sub(ps.tlsLastUnstableAt) <= dualTransportInstabilityWindow {
+		engaged = true
+	}
+	if !engaged {
+		for _, dp := range ps.directPaths {
+			if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
+				continue
+			}
+			if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
+				continue
+			}
+			if dp.unstable || dp.failStreak > 0 || dp.largeFailStreak > 0 ||
+				dp.loss.rate() >= lossNoiseFloor || dp.loss.fastRate() >= lossNoiseFloor {
+				engaged = true
+				break
+			}
+		}
+	}
+	if engaged {
+		latchUntil := now.Add(5 * time.Minute)
+		if latchUntil.After(ps.dualDirectLatchUntil) {
+			ps.dualDirectLatchUntil = latchUntil
+		}
 		return true
 	}
-	if !ps.tlsLastUnstableAt.IsZero() && now.Sub(ps.tlsLastUnstableAt) <= dualTransportInstabilityWindow {
-		return true
-	}
-	for _, dp := range ps.directPaths {
-		if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
-			continue
-		}
-		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
-			continue
-		}
-		if dp.unstable || dp.failStreak > 0 || dp.largeFailStreak > 0 ||
-			dp.loss.rate() >= lossNoiseFloor || dp.loss.fastRate() >= lossNoiseFloor {
-			return true
-		}
-	}
-	return false
+	return !ps.dualDirectLatchUntil.IsZero() && now.Before(ps.dualDirectLatchUntil)
 }
 
 // bestDirectPathMetricsLocked returns the lowest effective-cost alive direct path's (rttMs, loss, effCostMs).
