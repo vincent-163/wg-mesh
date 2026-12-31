@@ -69,6 +69,31 @@ func TestLargeProbeRandomPayloadAndIntegrity(t *testing.T) {
 	if ok, bidir, reason := verifyLargeProbePong(pp, legacyPong); !ok || bidir || reason != "legacy_peer" {
 		t.Fatalf("expected legacy_peer compatibility, got ok=%v bidir=%v reason=%q", ok, bidir, reason)
 	}
+
+	// Wire size invariant: both large MsgPing and MsgPong (including WGPSKTag + AEAD overhead)
+	// must be > 1150B UDP (reliably exercising large-UDP QoS/MTU paths) AND <= 1340B UDP
+	// (<= 1368B IPv4, safely below WireGuard MTU 1376 and PPPoE MTU 1492 so return Pongs are
+	// never silently blackholed on residential 1492B PPPoE uplinks).
+	pongWithTag := *pong
+	pongWithTag.WGPSKTag = "0123456789abcdef"
+	pingFrame, err := encodeControlFrame(ping1)
+	if err != nil {
+		t.Fatalf("encode ping: %v", err)
+	}
+	pongFrame, err := encodeControlFrame(&pongWithTag)
+	if err != nil {
+		t.Fatalf("encode pong: %v", err)
+	}
+	// Outer PQ/Noise transport overhead is <= 40 bytes (1B type + 4B idx + 8B counter + 16B tag + margin).
+	const outerOverhead = 40
+	if len(pingFrame)+outerOverhead < 1150 || len(pingFrame)+outerOverhead > 1340 {
+		t.Fatalf("large MsgPing UDP wire size out of safe bounds: frame=%d est_udp=%d (want 1150..1340)",
+			len(pingFrame), len(pingFrame)+outerOverhead)
+	}
+	if len(pongFrame)+outerOverhead < 1150 || len(pongFrame)+outerOverhead > 1340 {
+		t.Fatalf("large MsgPong UDP wire size out of safe bounds: frame=%d est_udp=%d (want 1150..1340)",
+			len(pongFrame), len(pongFrame)+outerOverhead)
+	}
 }
 
 // TestHandshakeTriggersLargeProbeEndToEnd verifies that two live engines automatically exchange

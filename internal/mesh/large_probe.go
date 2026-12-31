@@ -12,10 +12,14 @@ import (
 
 const (
 	// Large-packet random payload probe parameters:
-	// 900B raw random -> 1200B base64 -> ~1320B encrypted control packet (~1348B IPv4+UDP),
-	// safely under WireGuard MTU 1376 while reliably detecting ISP/GFW large-packet QoS drops
-	// or MTU blackholes on both UDP and TLS paths equally.
-	largeProbeRawBytes         = 900
+	// Request: 840B raw random -> 1120B base64 -> ~1232B encrypted UDP (~1260B IPv4).
+	// Response: 750B raw random -> 1000B base64 + ProbeHash + ProbeRespHash + WGPSKTag
+	//           -> ~1269B encrypted UDP (~1297B IPv4).
+	// Both directions stay strictly under WireGuard MTU 1376 AND PPPoE MTU 1492 (~200B headroom;
+	// previously 900B raw in Pong expanded to 1469B UDP / 1497B IPv4 and was blackholed on every
+	// 1492B PPPoE link!) while still reliably detecting ISP/GFW >1200B UDP QoS drops.
+	largeProbeRawBytes         = 840
+	largeProbeRespRawBytes     = 750
 	largeProbeMaxRawBytes      = 1024
 	largeProbeMinRespRawBytes  = 600
 	largeProbePeriodicInterval = 12 * time.Second
@@ -73,6 +77,7 @@ func (e *Engine) sendLargeProbeOnSession(peerPub crypto.Key, as *activeSession) 
 				dp.pendingLarge = make(map[uint64]pendingPing)
 			}
 			dp.pendingLarge[pid] = pp
+			dp.lastLargeProbeSentAt = now
 		}
 	}
 	if ps.directSession == as {
@@ -129,7 +134,7 @@ func buildPongForPing(req *ControlMsg) *ControlMsg {
 	reqSum := sha256.Sum256(reqRaw)
 	resp.ProbeHash = base64.StdEncoding.EncodeToString(reqSum[:])
 
-	respRaw := make([]byte, largeProbeRawBytes)
+	respRaw := make([]byte, largeProbeRespRawBytes)
 	_, _ = rand.Read(respRaw)
 	respSum := sha256.Sum256(respRaw)
 	resp.ProbeData = base64.StdEncoding.EncodeToString(respRaw)

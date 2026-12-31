@@ -5302,21 +5302,33 @@ func (e *Engine) probeAndEvaluateLinks() {
 			pid := e.pingSeq.Add(1)
 			// Keep probing warming/unproven paths with large random packets so idle standby paths
 			// also accumulate verified continuous data + prove MTU health cleanly!
+			// IMPORTANT: Never starve small MsgPing keepalives when large probes are failing (e.g.
+			// on a genuine <1300B MTU tunnel). After a large probe is sent without a successful
+			// large pong, wait at least largeProbePeriodicInterval (12s) before retrying large so
+			// small MsgPings still run on intermediate 4s ticks to measure RTT & maintain liveness.
 			// In PowerSave mode (either side), skip periodic 1200B large probes on healthy paths
 			// (only run 1 initial check on a brand-new direct path or when largeFailStreak > 0).
+			largeProbeRetryDue := dp.lastLargeProbeSentAt.IsZero() || now.Sub(dp.lastLargeProbeSentAt) >= largeProbePeriodicInterval
 			var needLarge bool
 			if dpExcessive {
 				needLarge = false
 			} else if e.cfg.PowerSave || ps.peerPowerSave {
-				needLarge = (!dp.largeOK && dp.lastLargePongAt.IsZero()) || dp.largeFailStreak > 0
+				needLarge = ((!dp.largeOK && dp.lastLargePongAt.IsZero()) || dp.largeFailStreak > 0) && largeProbeRetryDue
 			} else {
 				warmingUnproven := !dp.unstable && !dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge)
-				needLarge = !dp.largeOK || dp.largeFailStreak > 0 || dp.lastLargePongAt.IsZero() ||
-					now.Sub(dp.lastLargePongAt) >= largeProbePeriodicInterval ||
-					(warmingUnproven && now.Sub(dp.lastLargePongAt) >= 4*time.Second)
+				if dp.largeFailStreak > 0 || (!dp.largeOK && !dp.lastLargeProbeSentAt.IsZero()) {
+					// Large probe already in-flight or failing: throttle retries to 12s so small
+					// MsgPing runs on intermediate ticks instead of triggering 48s dead_or_expired loops.
+					needLarge = largeProbeRetryDue
+				} else {
+					needLarge = !dp.largeOK || dp.lastLargePongAt.IsZero() ||
+						now.Sub(dp.lastLargePongAt) >= largeProbePeriodicInterval ||
+						(warmingUnproven && now.Sub(dp.lastLargePongAt) >= 4*time.Second)
+				}
 			}
 			var pingFrame []byte
 			if needLarge {
+				dp.lastLargeProbeSentAt = now
 				if dp.pendingLarge == nil {
 					dp.pendingLarge = make(map[uint64]pendingPing)
 				}

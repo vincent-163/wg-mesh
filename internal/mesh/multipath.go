@@ -77,8 +77,9 @@ type directPath struct {
 	degradedAt       time.Time
 	provenLogged     bool
 	schedWeight      float64
-	lastRekeyAttempt time.Time
-	lastProbeSentAt  time.Time
+	lastRekeyAttempt     time.Time
+	lastProbeSentAt      time.Time
+	lastLargeProbeSentAt time.Time
 	pendingPings     map[uint64]time.Time
 	pendingLarge     map[uint64]pendingPing
 	lossCountedPings map[uint64]struct{}
