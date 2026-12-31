@@ -307,20 +307,28 @@ func (ml *MetricsLogger) RecordSample(snap StatusSnapshot) {
 		prev, seen := ml.lastPeers[p.Pub]
 		if seen {
 			if prev.mode != p.Mode {
-				_ = ml.writeRecordLocked(now, MetricsRecord{
-					TS:   now.Unix(),
-					Type: "event",
-					Event: &MetricsEvent{
-						Kind:     "link_switch",
-						PeerIP:   p.IP,
-						PeerHost: p.Host,
-						PeerPub:  p.Pub,
-						From:     prev.mode,
-						To:       p.Mode,
-						Reason:   "observed_transition",
-						Detail:   fmt.Sprintf("rtt=%dms loss_f=%.1f%% sw_delta=%d", p.RTTMs, p.LossFast, p.Switches-prev.sw),
-					},
-				})
+				// Suppress noisy observed_transition events caused solely by dual-active UDP+TLS
+				// primary mirror label flips (sw_delta==0 between two direct WAN modes).
+				isDirectWAN := func(m string) bool {
+					return m == "direct" || m == "direct-nat" || m == "direct-tls"
+				}
+				swDelta := p.Switches - prev.sw
+				if !(swDelta == 0 && isDirectWAN(prev.mode) && isDirectWAN(p.Mode)) {
+					_ = ml.writeRecordLocked(now, MetricsRecord{
+						TS:   now.Unix(),
+						Type: "event",
+						Event: &MetricsEvent{
+							Kind:     "link_switch",
+							PeerIP:   p.IP,
+							PeerHost: p.Host,
+							PeerPub:  p.Pub,
+							From:     prev.mode,
+							To:       p.Mode,
+							Reason:   "observed_transition",
+							Detail:   fmt.Sprintf("rtt=%dms loss_f=%.1f%% sw_delta=%d", p.RTTMs, p.LossFast, swDelta),
+						},
+					})
+				}
 			}
 			if prev.pq != p.PQ {
 				_ = ml.writeRecordLocked(now, MetricsRecord{

@@ -409,6 +409,7 @@ type peerState struct {
 	lastBoundRelayAt time.Time
 	lastLinkHintSent time.Time
 	activeEndpoint   string // actual WireGuard endpoint currently programmed
+	selfPublicIP     string // peer's PQ-authenticated self-declared/consensus public IPv4
 	lastLinkSwitch   time.Time
 	linkSwitchCount  int
 	registeredAcked  bool
@@ -455,6 +456,9 @@ type Engine struct {
 	observedEndpointAt     time.Time
 	observedPublicIPByPeer map[crypto.Key]observedWGEPEntry // per-observer public egress IP (prevents multi-egress PBR false rotation)
 	recentObservedPubIPs   map[string]time.Time             // all public egress IPs seen across observers within 10m
+	suspectedProxyIPs      map[string]time.Time             // quarantined transparent UDP MITM/proxy IPv4 -> expiry
+	suspectedProxyLogAt    map[string]time.Time             // rate-limit [security] quarantine logs per IP
+	localPublicIPsOverride func() []string                  // optional test hook for deterministic local static public IPs
 	blackholeSince         time.Time
 	lastNATRebindAttempt time.Time
 	lastWGPortRotate     time.Time
@@ -618,6 +622,8 @@ func NewEngine(cfg Config) (*Engine, error) {
 		selfObservedWGEPs:      make(map[crypto.Key]observedWGEPEntry),
 		observedPublicIPByPeer: make(map[crypto.Key]observedWGEPEntry),
 		recentObservedPubIPs:   make(map[string]time.Time),
+		suspectedProxyIPs:      make(map[string]time.Time),
+		suspectedProxyLogAt:    make(map[string]time.Time),
 		lastDirectUDPRxByIP:    make(map[string]time.Time),
 		wgStatsCache:       make(map[string]wg.PeerRuntimeStats),
 		candidates:         make(map[string]time.Time),
@@ -1372,6 +1378,9 @@ func (e *Engine) onCandidateDiscovered(ap netip.AddrPort, source string) {
 	if !isPublicGlobalIPv4(addr) && !e.cfg.AllowPrivateDiscovery {
 		return
 	}
+	if isPublicGlobalIPv4(addr) && e.isSuspectedProxyIP(net.IP(addr.AsSlice())) {
+		return
+	}
 	if !e.allowExternalDiscoveryDial() {
 		return
 	}
@@ -1416,6 +1425,10 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 	// to this endpoint (or a healthy LAN direct session to the same peer when dialing a WAN/secondary endpoint).
 	dialIsLAN := e.isPrivateLANIP(udpAddr.IP)
 	now := time.Now()
+	if !dialIsLAN && e.isSuspectedProxyIPLocked(ip4.String(), now) {
+		e.mu.Unlock()
+		return
+	}
 	// Skip unreachable cross-site RFC1918 LAN IPs (e.g. a home 192.168.1.x address gossiped to a public VPS
 	// or a phone on cellular): only allow private LAN dialing when the target IP falls in one of our local
 	// physical interface subnets, or the peer shares our public egress IP, or a live L2 lan-beacon arrived.
@@ -2285,6 +2298,11 @@ func (e *Engine) handleNoisePacketOrigin(src *net.UDPAddr, tlsChanID string, via
 	if len(pkt) < 5 {
 		return // silent drop
 	}
+	// Immediately drop direct non-LAN UDP packets from quarantined transparent UDP MITM/proxy IPs
+	// before performing any PQ crypto, session creation, or state mutation.
+	if viaRelay.IsZero() && tlsChanID == "" && src != nil && !e.isPrivateLANIP(src.IP) && e.isSuspectedProxyIP(src.IP) {
+		return
+	}
 
 	replyFn := func(out []byte) {
 		if viaRelay.IsZero() {
@@ -2779,7 +2797,16 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 			ps.directLargeFailStreak < largeProbeFailThreshold &&
 			curWGHealthy
 		if !newIsTLS && src != nil && !newIsLAN {
-			ps.wanEndpoint = src.String()
+			if suspected, reason := e.isSuspectedProxyUDPPathLocked(ps, src, "", now); suspected {
+				e.quarantineSuspectedProxyLocked(src.IP.To4().String(), ps, now, reason)
+				delete(e.sessionsByIdx, sess.LocalIndex)
+				e.mu.Unlock()
+				return nil
+			}
+			expectedIPs := e.peerExpectedPublicIPsLocked(ps)
+			if ps.wanEndpoint == "" || !curHealthyDirect || sameEndpointHost(ps.wanEndpoint, src.String()) || expectedIPs[src.IP.String()] {
+				ps.wanEndpoint = src.String()
+			}
 		}
 		if curHealthyLAN && !newIsLAN {
 			// Keep existing healthy LAN session and its WGPairPSK; do not downgrade to WAN or TLS.
@@ -3289,6 +3316,26 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 	// when the SAME observer reports a different egress IP!
 	publicIPChanged := false
 	directNonLAN := viaRelay.IsZero() && ((src != nil && !e.isPrivateLANIP(src.IP)) || tlsChanID != "")
+	if viaRelay.IsZero() && tlsChanID == "" && src != nil && !e.isPrivateLANIP(src.IP) {
+		obsIPForProxy := ""
+		if msg.ObservedAddress != "" {
+			if cleanObs, ok := registry.ValidateEndpoint(msg.ObservedAddress); ok {
+				if ap, err := netip.ParseAddrPort(cleanObs); err == nil && isPublicGlobalIPv4(ap.Addr().Unmap()) {
+					obsIPForProxy = ap.Addr().Unmap().String()
+				}
+			}
+		}
+		nowProxy := time.Now()
+		e.mu.Lock()
+		obsPSProxy := e.peers[fromPub]
+		suspected, reason := e.isSuspectedProxyUDPPathLocked(obsPSProxy, src, obsIPForProxy, nowProxy)
+		if suspected {
+			e.quarantineSuspectedProxyLocked(src.IP.To4().String(), obsPSProxy, nowProxy, reason)
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Unlock()
+	}
 	if msg.ObservedAddress != "" && directNonLAN {
 		if cleanObs, ok := registry.ValidateEndpoint(msg.ObservedAddress); ok {
 			if ap, err := netip.ParseAddrPort(cleanObs); err == nil && (isPublicGlobalIPv4(ap.Addr()) || e.cfg.AllowPrivateDiscovery) {
@@ -3296,15 +3343,29 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				nowObs := time.Now()
 				e.mu.Lock()
 				obsPS := e.peers[fromPub]
-				// Ignore ObservedAddress carried by a stray/SNATted non-primary UDP packet when
-				// we already have a healthy active direct-tls session to this peer (e.g. a transient
-				// proxy/CGNAT UDP reflection from an ephemeral port must not trigger a false
-				// public-ip-changed teardown of all healthy outbound TLS channels).
-				strayNonPrimaryUDP := tlsChanID == "" && src != nil && obsPS != nil &&
-					obsPS.directSession != nil && obsPS.directSession.tlsChannelID != "" &&
-					nowObs.Sub(obsPS.lastDirectPong) < e.peerDirectPongTimeoutLocked(obsPS) &&
-					(e.isOutboundPublicTLSChan(obsPS.directSession.tlsChannelID) ||
-						(obsPS.remoteCtrlPort > 0 && uint16(src.Port) != obsPS.remoteCtrlPort))
+				// Ignore ObservedAddress carried by a stray/SNATted non-primary UDP packet when:
+				// - this node has local static public IP(s) and newPubIP is foreign, OR
+				// - we already have a healthy live TLS path to this peer, OR
+				// - we already have a healthy live UDP path to this peer at a different IP.
+				localStaticSet := e.localStaticPublicIPSetLocked()
+				foreignForStaticHost := len(localStaticSet) > 0 && !localStaticSet[newPubIP]
+				peerHasOtherHealthyUDP := false
+				if tlsChanID == "" && src != nil && obsPS != nil {
+					for _, dp := range obsPS.directPaths {
+						if dp != nil && dp.transport == "udp" && dp.remoteAddr != nil &&
+							dp.remoteAddr.IP.String() != src.IP.String() &&
+							e.isDirectPathAliveLocked(dp, nowObs) && nowObs.Sub(dp.lastPongAt) < oldIPActivePongWindow {
+							peerHasOtherHealthyUDP = true
+							break
+						}
+					}
+				}
+				strayNonPrimaryUDP := foreignForStaticHost || (tlsChanID == "" && src != nil && obsPS != nil &&
+					(e.hasHealthyTLSPathLocked(obsPS, nowObs) || peerHasOtherHealthyUDP ||
+						(obsPS.directSession != nil && obsPS.directSession.tlsChannelID != "" &&
+							nowObs.Sub(obsPS.lastDirectPong) < e.peerDirectPongTimeoutLocked(obsPS) &&
+							(e.isOutboundPublicTLSChan(obsPS.directSession.tlsChannelID) ||
+								(obsPS.remoteCtrlPort > 0 && uint16(src.Port) != obsPS.remoteCtrlPort)))))
 				if !strayNonPrimaryUDP {
 					e.observedEndpoint = cleanObs
 					e.observedEndpointAt = nowObs
@@ -3319,13 +3380,17 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					if seenRecently && nowObs.Sub(seenAt) > 10*time.Minute {
 						seenRecently = false
 					}
-					if hadPrev && prevByPeer.ep != "" && prevByPeer.ep != newPubIP && !seenRecently {
+					oldStillAlive := hadPrev && prevByPeer.ep != "" && prevByPeer.ep != newPubIP &&
+						e.isOldPublicIPStillConfirmedByOthersLocked(prevByPeer.ep, fromPub, nowObs)
+					if hadPrev && prevByPeer.ep != "" && prevByPeer.ep != newPubIP && !seenRecently && !oldStillAlive {
 						log.Printf("[nat] detected public egress IP change via peer=%s: %s -> %s (observed=%s)",
 							fromPub.Short(), prevByPeer.ep, newPubIP, cleanObs)
 						publicIPChanged = true
 					}
-					e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
-					e.recentObservedPubIPs[newPubIP] = nowObs
+					if !oldStillAlive {
+						e.observedPublicIPByPeer[fromPub] = observedWGEPEntry{ep: newPubIP, seenAt: nowObs}
+						e.recentObservedPubIPs[newPubIP] = nowObs
+					}
 				}
 				e.mu.Unlock()
 			}
@@ -3460,10 +3525,25 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		if msg.ControlPort > 0 {
 			ps.remoteCtrlPort = msg.ControlPort
 		}
+		if msg.SelfPublicIP != "" {
+			if addr, err := netip.ParseAddr(msg.SelfPublicIP); err == nil && isPublicGlobalIPv4(addr.Unmap()) {
+				ps.selfPublicIP = addr.Unmap().String()
+			}
+		}
 		// Authoritative direct Register/RegisterAck from the peer itself refreshes/replaces its TLS endpoints
 		// (so decommissioned ports expire immediately); relayed Register still merges with TTL.
 		if viaRelay.IsZero() || len(msg.TLSEndpoints) > 0 || msg.TLSSNI != "" {
 			e.mergeTLSEndpointsLocked(ps, msg.TLSEndpoints, msg.TLSSNI, viaRelay.IsZero())
+		}
+		// Re-check direct non-LAN UDP source now that we have the peer's freshly authenticated
+		// TLSEndpoints & SelfPublicIP (catches cold-start transparent UDP MITM on first MsgRegister).
+		if viaRelay.IsZero() && tlsChanID == "" && src != nil && !e.isPrivateLANIP(src.IP) {
+			nowRegProxy := time.Now()
+			if suspected, reason := e.isSuspectedProxyUDPPathLocked(ps, src, "", nowRegProxy); suspected {
+				e.quarantineSuspectedProxyLocked(src.IP.To4().String(), ps, nowRegProxy, reason)
+				e.mu.Unlock()
+				return
+			}
 		}
 		if len(msg.LANEndpoints) > 0 {
 			added := e.mergeLANEndpointsLocked(ps, msg.LANEndpoints)
@@ -3629,11 +3709,13 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 		if ps, ok := e.peers[fromPub]; ok {
 			ackPSKTag = wgPSKTag(ps.wgPairPSK)
 		}
+		selfPubAck, _ := e.confirmedSelfPublicIPLocked(time.Now())
 		ackMsg := &ControlMsg{
 			Type:                MsgRegisterAck,
 			IP:                  msg.IP,
 			OccupiedIPs:         e.reg.OccupiedIPs(),
 			ObservedAddress:     addrStr(src),
+			SelfPublicIP:        selfPubAck,
 			ObservedWGEndpoint:  observedPeerWGEP,
 			RawWGCap:            true,
 			MultiHopCap:         true,
@@ -3691,6 +3773,11 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 				ps.multiHopCap = true
 			}
 			ps.nativeWGUnavailable = msg.NativeWGUnavailable
+			if msg.SelfPublicIP != "" {
+				if addr, err := netip.ParseAddr(msg.SelfPublicIP); err == nil && isPublicGlobalIPv4(addr.Unmap()) {
+					ps.selfPublicIP = addr.Unmap().String()
+				}
+			}
 			if msg.IP != "" && msg.IP == e.localIP.String() {
 				e.localPeerAckCount++
 				e.localIPLocked = true
@@ -4489,6 +4576,7 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 	if !selfSym {
 		selfWGEP = e.selfObservedWGEP
 	}
+	selfPub, _ := e.confirmedSelfPublicIPLocked(time.Now())
 	e.mu.Unlock()
 	return &ControlMsg{
 		Type:                MsgRegister,
@@ -4502,6 +4590,7 @@ func (e *Engine) buildRegisterMsg(src *net.UDPAddr) *ControlMsg {
 		TLSSNI:              e.localTLSSNI(),
 		OccupiedIPs:         e.reg.OccupiedIPs(),
 		ObservedAddress:     addrStr(src),
+		SelfPublicIP:        selfPub,
 		ObservedWGEndpoint:  selfWGEP,
 		WGSymmetricNAT:      selfSym,
 		RawWGCap:            true,
@@ -4625,7 +4714,17 @@ func (e *Engine) buildPeerExchangeMsg(src *net.UDPAddr) *ControlMsg {
 				ctrlEP = ps.wanEndpoint
 			}
 		}
-		e.pruneTLSEndpointsLocked(ps, time.Now())
+		nowGossip := time.Now()
+		if e.isSuspectedProxyEndpointLocked(ctrlEP, nowGossip) {
+			ctrlEP = ""
+		} else if ctrlEP != "" {
+			if tlsIPs := e.peerTLSPublicIPsLocked(ps); len(tlsIPs) > 0 {
+				if ap, err := netip.ParseAddrPort(ctrlEP); err == nil && isPublicGlobalIPv4(ap.Addr().Unmap()) && !tlsIPs[ap.Addr().Unmap().String()] {
+					ctrlEP = ""
+				}
+			}
+		}
+		e.pruneTLSEndpointsLocked(ps, nowGossip)
 		var peerTLSs []string
 		if len(ps.tlsEndpoints) > 0 {
 			peerTLSs = append([]string(nil), ps.tlsEndpoints...)
@@ -5567,6 +5666,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			neverSeenGrace = 45 * time.Second
 		}
 		peerLongOffline := !peerRecentlyActive && ((ps.lastSeen.IsZero() && now.Sub(e.startedAt) > neverSeenGrace) || (!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 30*time.Minute))
+		peerVeryLongOffline := !peerRecentlyActive && ((ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 10*time.Minute) || (!ps.lastSeen.IsZero() && now.Sub(ps.lastSeen) > 24*time.Hour))
 		powerSaveIdleRelayed := (e.cfg.PowerSave || ps.peerPowerSave) && relayedCtrlHealthy &&
 			(ps.lastWGDataAt.IsZero() || now.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow)
 		recoveryIntv := flatDirectRecoveryInterval
@@ -5629,7 +5729,9 @@ func (e *Engine) probeAndEvaluateLinks() {
 		directIsLANNow = ps.directSession != nil && !directIsTLSNow && e.isPrivateLANAddr(ps.directSession.remoteAddr)
 		peerRecentlyActive3c := e.isPeerRecentlyActiveLocked(ps, directCtrlHealthy, now)
 		tlsFallbackIntv := flatDirectRecoveryInterval
-		if peerLongOffline {
+		if peerVeryLongOffline {
+			tlsFallbackIntv = 60 * time.Minute
+		} else if peerLongOffline {
 			tlsFallbackIntv = 10 * time.Minute
 		} else if !peerRecentlyActive3c || powerSaveIdleRelayed {
 			tlsFallbackIntv = powerSaveIdleDirectRecoveryIntv
