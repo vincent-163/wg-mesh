@@ -29,14 +29,19 @@ const (
 
 	// Relative high-latency auto-ignore ratios (ZERO absolute RTT thresholds so high-RTT
 	// uplinks such as GEO/MEO satellite links work seamlessly by pure shortest-path comparison):
-	//  - Against a clean shortest path (loss < 4%): ignore any route >= 2.5x worse in both raw
-	//    RTT and effective cost (RTT / (1-loss)^2).
-	//  - Against a lossy shortest path (loss >= 4%): ignore any route >= 4x worse in both raw
-	//    RTT and effective cost (preserving smooth SWRR across moderately asymmetric unstable paths).
-	highLatencyCleanRatioNum = 5 // 5/2 = 2.5x
-	highLatencyCleanRatioDen = 2
-	highLatencyLossyRatio    = 4 // 4x
-	highLatencyStandbyProbe  = 30 * time.Second
+	//  - Same transport (e.g. multiple public UDP IPs or forwarders): ignore >= 2.5x worse vs
+	//    clean (<4% loss) reference, or >= 4x worse vs lossy reference.
+	//  - Cross transport (UDP vs REALITY-PSK TLS): TCP/TLS queueing or relay load commonly runs
+	//    2.5-3.5x slower than raw UDP while still serving as the sole loss-resistant second leg,
+	//    so use wider relative ratios (>= 4x clean, >= 6x lossy) before ignoring cross-transport.
+	//  - highLatencyStandbyProbe MUST stay strictly below baseDirectPongTimeout()/2 (~12s < 25s)
+	//    so throttled standby paths never falsely expire as dead_or_expired and trigger reconnect loops.
+	highLatencyCleanRatioNum            = 5 // 5/2 = 2.5x (same transport, clean ref)
+	highLatencyCleanRatioDen            = 2
+	highLatencyLossyRatio               = 4 // 4x (same transport, lossy ref)
+	highLatencyCrossTransportCleanRatio = 4 // 4x (UDP vs TLS, clean ref)
+	highLatencyCrossTransportLossyRatio = 6 // 6x (UDP vs TLS, lossy ref)
+	highLatencyStandbyProbe             = 12 * time.Second
 )
 
 // directPath tracks one live direct transport connection (either UDP or REALITY-PSK TLS)
@@ -149,7 +154,7 @@ func (dp *directPath) isProven(now time.Time, minBytes, minPkts uint64, minAge t
 	return dp.consecDataBytes >= minBytes && dp.consecDataPkts >= minPkts
 }
 
-func (e *Engine) isDirectPathAliveLocked(dp *directPath, now time.Time) bool {
+func (e *Engine) isDirectPathAliveLocked(ps *peerState, dp *directPath, now time.Time) bool {
 	if dp == nil || dp.session == nil || dp.session.sess == nil || dp.session.sess.IsExpired() {
 		return false
 	}
@@ -166,18 +171,19 @@ func (e *Engine) isDirectPathAliveLocked(dp *directPath, now time.Time) bool {
 	if dp.failStreak >= 4 {
 		return false
 	}
-	pongWin := e.baseDirectPongTimeout() + 5*time.Second
+	baseTimeout := e.peerDirectPongTimeoutLocked(ps)
+	pongWin := baseTimeout + 5*time.Second
 	if pongWin < 25*time.Second {
 		pongWin = 25 * time.Second
 	}
 	if !dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) < pongWin {
 		return true
 	}
-	return now.Sub(dp.createdAt) < e.baseDirectPongTimeout()
+	return now.Sub(dp.createdAt) < baseTimeout
 }
 
-func (e *Engine) isDirectPathHealthyLocked(dp *directPath, now time.Time) bool {
-	if !e.isDirectPathAliveLocked(dp, now) {
+func (e *Engine) isDirectPathHealthyLocked(ps *peerState, dp *directPath, now time.Time) bool {
+	if !e.isDirectPathAliveLocked(ps, dp, now) {
 		return false
 	}
 	if dp.unstable || dp.failStreak >= 2 || dp.largeFailStreak >= largeProbeFailThreshold {
@@ -205,7 +211,7 @@ func (e *Engine) hasHealthyTLSPathLocked(ps *peerState, now time.Time) bool {
 		if k == primaryKey {
 			continue
 		}
-		if dp != nil && dp.transport == "tls" && e.isDirectPathHealthyLocked(dp, now) {
+		if dp != nil && dp.transport == "tls" && e.isDirectPathHealthyLocked(ps, dp, now) {
 			return true
 		}
 	}
@@ -396,8 +402,8 @@ func (e *Engine) enforcePerTransportCapLocked(ps *peerState, transport string, k
 		if aPrim != bPrim {
 			return !aPrim
 		}
-		aAlive := e.isDirectPathAliveLocked(a, now)
-		bAlive := e.isDirectPathAliveLocked(b, now)
+		aAlive := e.isDirectPathAliveLocked(ps, a, now)
+		bAlive := e.isDirectPathAliveLocked(ps, b, now)
 		if aAlive != bAlive {
 			return !aAlive
 		}
@@ -549,6 +555,14 @@ func (e *Engine) isPathLatencyExcessiveLocked(cand, ref *directPath) bool {
 	if candEff <= 0 {
 		candEff = cand.rttMs
 	}
+	if cand.transport != ref.transport {
+		if refLoss < lossRecoveryMaxThreshold {
+			return cand.rttMs >= ref.rttMs*highLatencyCrossTransportCleanRatio &&
+				candEff >= refEff*highLatencyCrossTransportCleanRatio
+		}
+		return cand.rttMs >= ref.rttMs*highLatencyCrossTransportLossyRatio &&
+			candEff >= refEff*highLatencyCrossTransportLossyRatio
+	}
 	if refLoss < lossRecoveryMaxThreshold {
 		return cand.rttMs*highLatencyCleanRatioDen >= ref.rttMs*highLatencyCleanRatioNum &&
 			candEff*highLatencyCleanRatioDen >= refEff*highLatencyCleanRatioNum
@@ -566,7 +580,7 @@ func (e *Engine) bestHealthyDirectRefLocked(ps *peerState, now time.Time) *direc
 	var bestLarge, bestAny *directPath
 	var bestLargeEff, bestAnyEff int64
 	for _, dp := range ps.directPaths {
-		if dp == nil || dp.rttMs <= 0 || !e.isDirectPathHealthyLocked(dp, now) {
+		if dp == nil || dp.rttMs <= 0 || !e.isDirectPathHealthyLocked(ps, dp, now) {
 			continue
 		}
 		eff := effectiveEdgeCostMs(dp.rttMs, dp.loss.rate())
@@ -619,7 +633,7 @@ func (e *Engine) bestNonLANUDPPathLocked(ps *peerState, now time.Time) *directPa
 		if dp == nil || dp.transport != "udp" || dp.remoteAddr == nil || e.isPrivateLANIP(dp.remoteAddr.IP) {
 			continue
 		}
-		if !e.isDirectPathAliveLocked(dp, now) {
+		if !e.isDirectPathAliveLocked(ps, dp, now) {
 			continue
 		}
 		eff := int64(1 << 30)
@@ -631,8 +645,8 @@ func (e *Engine) bestNonLANUDPPathLocked(ps *peerState, now time.Time) *directPa
 			bestEff = eff
 			continue
 		}
-		bestHealthy := e.isDirectPathHealthyLocked(best, now)
-		dpHealthy := e.isDirectPathHealthyLocked(dp, now)
+		bestHealthy := e.isDirectPathHealthyLocked(ps, best, now)
+		dpHealthy := e.isDirectPathHealthyLocked(ps, dp, now)
 		if dpHealthy != bestHealthy {
 			if dpHealthy {
 				best = dp
@@ -666,7 +680,7 @@ func (e *Engine) hasAliveDualDirectTransportsLocked(ps *peerState, now time.Time
 	bestRef := e.bestHealthyDirectRefLocked(ps, now)
 	udpCount, verifiedUDPCount, tlsCount := 0, 0, 0
 	for _, dp := range ps.directPaths {
-		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
+		if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
 			continue
 		}
 		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
@@ -703,7 +717,7 @@ func (e *Engine) isDualDirectActiveLocked(ps *peerState, now time.Time) bool {
 		return true
 	}
 	for _, dp := range ps.directPaths {
-		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
+		if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
 			continue
 		}
 		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
@@ -723,7 +737,7 @@ func (e *Engine) bestDirectPathMetricsLocked(ps *peerState, now time.Time) (best
 		return 0, 0, 0, false
 	}
 	for _, dp := range ps.directPaths {
-		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
+		if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
 			continue
 		}
 		if dp.largeFailStreak >= largeProbeFailThreshold {
@@ -771,7 +785,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		if dp == nil {
 			continue
 		}
-		alive := e.isDirectPathAliveLocked(dp, now)
+		alive := e.isDirectPathAliveLocked(ps, dp, now)
 		if !alive {
 			dp.markUnstable(now)
 			e.recordTransportInstabilityLocked(ps, dp.transport, now)
@@ -801,7 +815,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 				provenUDPBest = dp
 			}
 		}
-		if e.isDirectPathHealthyLocked(dp, now) {
+		if e.isDirectPathHealthyLocked(ps, dp, now) {
 			// A path is verified only after it has received at least one real MsgPong (rttMs > 0).
 			if dp.rttMs > 0 {
 				if verifiedHealthyBest == nil || e.isPathBetterLocked(dp, verifiedHealthyBest, now) {
@@ -825,11 +839,13 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 	// Select replacement primary if current primary is missing, dead, unstable, OR has excessively
 	// high latency compared to an already-healthy much faster path in ps.directPaths!
 	// NEVER promote an un-ponged (rttMs == 0) standby path over a still-alive primary!
-	primaryAlive := primary != nil && e.isDirectPathAliveLocked(primary, now)
-	primaryHealthy := primary != nil && e.isDirectPathHealthyLocked(primary, now)
+	primaryAlive := primary != nil && e.isDirectPathAliveLocked(ps, primary, now)
+	primaryHealthy := primary != nil && e.isDirectPathHealthyLocked(ps, primary, now)
+	excessiveCooldownOK := ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 30*time.Second
 	primaryExcessiveLatency := primaryHealthy && bestHealthyRef != nil && bestHealthyRef != primary &&
 		(bestHealthyRef.largeOK || !primary.largeOK) &&
-		e.isPathLatencyExcessiveLocked(primary, bestHealthyRef)
+		e.isPathLatencyExcessiveLocked(primary, bestHealthyRef) &&
+		excessiveCooldownOK
 	var candidate *directPath
 	if primaryExcessiveLatency {
 		candidate = bestHealthyRef
@@ -857,7 +873,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			var cleanerEff int64
 			primEff := effectiveEdgeCostMs(primary.rttMs, primLoss)
 			for _, dp := range ps.directPaths {
-				if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(dp, now) || dp.rttMs <= 0 || !dp.largeOK {
+				if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(ps, dp, now) || dp.rttMs <= 0 || !dp.largeOK {
 					continue
 				}
 				cl := dp.loss.rate()
@@ -954,17 +970,21 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		reason string
 	}
 	var toEvict []evictCandidate
+	udpGraceWin := 45 * time.Second
+	if pw := e.peerDirectPongTimeoutLocked(ps) + 20*time.Second; pw > udpGraceWin {
+		udpGraceWin = pw
+	}
 	for _, dp := range ps.directPaths {
 		if dp == nil || dp.key == primaryKey {
 			continue
 		}
-		alive := e.isDirectPathAliveLocked(dp, now)
+		alive := e.isDirectPathAliveLocked(ps, dp, now)
 		if !alive && now.Sub(dp.createdAt) >= 15*time.Second {
-			// Hold eviction for a non-expired UDP standby path during brief (<45s) burst loss so
+			// Hold eviction for a non-expired UDP standby path during brief burst loss so
 			// probeLoop can recover it in-place when packets resume.
 			udpBurstGrace := dp.transport == "udp" &&
 				dp.session != nil && dp.session.sess != nil && !dp.session.sess.IsExpired() &&
-				!dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) < 45*time.Second
+				!dp.lastPongAt.IsZero() && now.Sub(dp.lastPongAt) < udpGraceWin
 			if udpBurstGrace {
 				continue
 			}
@@ -1176,7 +1196,7 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 	var anyAlive *scoredPath
 	hasNonMTUBlocked := false
 	for _, dp := range ps.directPaths {
-		if dp == nil || !e.isDirectPathAliveLocked(dp, now) {
+		if dp == nil || !e.isDirectPathAliveLocked(ps, dp, now) {
 			continue
 		}
 		w, mtuBlk, fill := e.directPathPacketWeightLocked(dp, pktLen, now)
@@ -1260,7 +1280,7 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		} else {
 			// Check for a same-transport healthy non-excessive standby path for handshake redundancy.
 			for _, dp := range ps.directPaths {
-				if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(dp, now) {
+				if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(ps, dp, now) {
 					continue
 				}
 				if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {
@@ -1331,7 +1351,7 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		legacyPrimary := ps.directPaths[directPathKeyForSession(ps.directSession)]
 		legacyDegraded := legacyPrimary != nil && (legacyPrimary.unstable || legacyPrimary.failStreak > 0 || legacyPrimary.largeFailStreak > 0)
 		if (primary.unstable || primary.failStreak > 0 || primary.largeFailStreak > 0 || legacyDegraded) &&
-			spillover != nil && e.isDirectPathHealthyLocked(spillover, now) {
+			spillover != nil && e.isDirectPathHealthyLocked(ps, spillover, now) {
 			dupBackup = spillover
 		}
 		return primary, dupBackup, spillover
@@ -1341,7 +1361,7 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 	//    not excessively slower than a healthy alternative, with spillover to alternate viable path
 	//    and warmup duplication only for non-excessive newly-dialed replacements.
 	primaryKey := directPathKeyForSession(ps.directSession)
-	if p := ps.directPaths[primaryKey]; p != nil && e.isDirectPathAliveLocked(p, now) &&
+	if p := ps.directPaths[primaryKey]; p != nil && e.isDirectPathAliveLocked(ps, p, now) &&
 		!(bestRef != nil && p != bestRef && (bestRef.largeOK || !p.largeOK) && e.isPathLatencyExcessiveLocked(p, bestRef)) &&
 		(!hasNonMTUBlocked || !(pktLen > 1000 && !p.largeOK && p.largeFailStreak >= largeProbeFailThreshold)) {
 		primary = p
@@ -1356,7 +1376,7 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 	}
 	primaryDegraded := primary.unstable || primary.failStreak > 0 || primary.largeFailStreak > 0
 	for _, dp := range ps.directPaths {
-		if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(dp, now) {
+		if dp == nil || dp == primary || !e.isDirectPathHealthyLocked(ps, dp, now) {
 			continue
 		}
 		if bestRef != nil && dp != bestRef && (bestRef.largeOK || !dp.largeOK) && e.isPathLatencyExcessiveLocked(dp, bestRef) {

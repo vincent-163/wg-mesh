@@ -1459,7 +1459,7 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 				if source == "multipath-standby" || source == "direct-recovery" || source == "direct-recovery-wan" {
 					hasAliveUDP := false
 					for _, dp := range ps.directPaths {
-						if dp != nil && dp.transport == "udp" && dp.remoteAddr != nil && dp.remoteAddr.String() == norm && e.isDirectPathAliveLocked(dp, now) {
+						if dp != nil && dp.transport == "udp" && dp.remoteAddr != nil && dp.remoteAddr.String() == norm && e.isDirectPathAliveLocked(ps, dp, now) {
 							hasAliveUDP = true
 							break
 						}
@@ -1486,7 +1486,7 @@ func (e *Engine) dialCandidateAddress(addrStr string, source string) {
 		// Skip re-dialing any UDP endpoint that is ALREADY connected & alive as a standby multi-IP
 		// directPath for this peer (prevents repeated PQ handshakes on secondary IPs/forwarders).
 		for _, dp := range ps.directPaths {
-			if dp != nil && dp.transport == "udp" && dp.remoteAddr != nil && dp.remoteAddr.String() == norm && e.isDirectPathAliveLocked(dp, now) {
+			if dp != nil && dp.transport == "udp" && dp.remoteAddr != nil && dp.remoteAddr.String() == norm && e.isDirectPathAliveLocked(ps, dp, now) {
 				e.mu.Unlock()
 				return
 			}
@@ -2817,9 +2817,21 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 		// When the current WAN primary (UDP or TLS) is healthy, keep it as primary (never clobbering
 		// directSession or linkMode) and register this incoming path as a live redundant standby path
 		// in ps.directPaths so it warms up in parallel and can seamlessly take over if primary degrades.
-		if curHealthyDirect && !newIsLAN && !(e.cfg.PreferTLSWAN && newIsTLS && !curIsTLS) {
-			curPrimaryKey := directPathKeyForSession(ps.directSession)
-			newPathKey := directPathKey(src, tlsChanID)
+		curPrimaryKey := directPathKeyForSession(ps.directSession)
+		newPathKey := directPathKey(src, tlsChanID)
+		preferTLSOverride := e.cfg.PreferTLSWAN && newIsTLS && !curIsTLS
+		if preferTLSOverride && curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
+			curPrimaryDP := ps.directPaths[curPrimaryKey]
+			existingNewDP := ps.directPaths[newPathKey]
+			// Do not let periodic re-authentication on an already-tracked standby TLS path,
+			// an excessively slower TLS path, or an already dual-active clean UDP primary
+			// hijack primary back to direct-tls (prevents PROMOTE tls->udp <-> SWITCH direct-tls ping-pong).
+			if existingNewDP != nil ||
+				(curPrimaryDP != nil && e.isDualDirectActiveLocked(ps, now) && !curPrimaryDP.unstable && curPrimaryDP.loss.rate() < lossDegradedThreshold) {
+				preferTLSOverride = false
+			}
+		}
+		if curHealthyDirect && !newIsLAN && !preferTLSOverride {
 			if curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
 				// Always apply PQ WGPairPSK symmetrically on both primary and standby handshakes!
 				// In multi-path mode, Node A's primary (e.g. TLS) is often Node B's standby (UDP primary),
@@ -5280,8 +5292,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				continue
 			}
 			// Auto-ignore excessively high-latency standby paths: skip 1300B large probes and throttle
-			// keepalive pings to 30s while a much faster healthy path exists (so we detect if RTT improves
-			// or if it's needed as emergency fallback, without wasting bandwidth/CPU).
+			// keepalive pings to highLatencyStandbyProbe (12s, strictly below the 25s alive window so
+			// standby paths never falsely expire as dead_or_expired and trigger reconnect loops).
 			dpExcessive := ps.directSession != dp.session && e.isDirectPathExcessiveLatencyLocked(ps, dp, now)
 			if dpExcessive && !dp.lastProbeSentAt.IsZero() && now.Sub(dp.lastProbeSentAt) < highLatencyStandbyProbe {
 				continue
@@ -5538,7 +5550,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 				var chosenDP *directPath
 				var chosenAge time.Duration
 				for _, dp := range ps.directPaths {
-					if dp == nil || dp.key == primaryKey2c || !e.isDirectPathAliveLocked(dp, now) {
+					if dp == nil || dp.key == primaryKey2c || !e.isDirectPathAliveLocked(ps, dp, now) {
 						continue
 					}
 					if e.isDirectPathExcessiveLatencyLocked(ps, dp, now) {
@@ -6120,7 +6132,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 						e.recordTransportInstabilityLocked(ps, dp.transport, now)
 						// Only close immediately if the TCP/TLS channel is already dead; otherwise keep it
 						// retained in ps.directPaths until replacement path graduates (proven bytes + survival age).
-						if !e.isDirectPathAliveLocked(dp, now) {
+						if !e.isDirectPathAliveLocked(ps, dp, now) {
 							deadTLSChan = e.removeDirectPathLocked(ps, pathKey)
 						}
 					} else {

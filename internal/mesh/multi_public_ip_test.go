@@ -313,3 +313,79 @@ func TestSatelliteHighRTTPathsUsePureRelativeShortestPath(t *testing.T) {
 	}
 	e.mu.Unlock()
 }
+
+// TestHighLatencyStandbyDoesNotStarveOrPingPong guards against three regressions observed on Plane 37:
+//  1. highLatencyStandbyProbe must stay strictly below baseDirectPongTimeout()/2 + 5s so throttled
+//     standby paths never falsely expire as dead_or_expired and loop every ~31s/48s.
+//  2. Cross-transport UDP vs TLS RTT spreads of 2.5x-3.9x (e.g. 66ms UDP vs 214ms TLS on netcup-us<->bandw,
+//     31ms UDP vs 120ms TLS on ali<->zxc) must NOT evict/ignore TLS or trigger PROMOTE primary tls->udp ping-pong,
+//     while >=4x cross-transport detours (e.g. 75ms TLS vs 550ms UDP) remain auto-ignored.
+//  3. peerPowerSave peers (e.g. mobile leaves probed every 30s) must honor peerDirectPongTimeoutLocked (~98s)
+//     inside isDirectPathAliveLocked so standby paths are not falsely evicted after 25s.
+func TestHighLatencyStandbyDoesNotStarveOrPingPong(t *testing.T) {
+	e := newMultiIPTestEngine(t, "192.168.37.7")
+	_, peerPub, _ := crypto.GenerateKeyPair()
+	now := time.Now()
+
+	// 1. Probe interval MUST be safely below direct pong alive window (prevents 31s/48s EVICT loops).
+	if aliveWin := e.baseDirectPongTimeout() + 5*time.Second; highLatencyStandbyProbe*2 >= aliveWin {
+		t.Fatalf("highLatencyStandbyProbe (%v) must stay < aliveWin/2 (%v) to prevent dead_or_expired loops",
+			highLatencyStandbyProbe, aliveWin/2)
+	}
+
+	e.mu.Lock()
+	ps := e.getOrCreatePeerLocked(peerPub)
+	ps.ip = "192.168.37.32"
+	ps.linkMode = "direct-tls"
+	ps.udpLastUnstableAt = now
+
+	udpAddr := &net.UDPAddr{IP: net.ParseIP("62.83.234.123"), Port: 51831}
+	tlsChan := "out:62.83.234.123:443"
+	dpUDP := makeTestDirectPath("udp:"+udpAddr.String(), "udp", udpAddr, "", 66, true, now)
+	dpTLS := makeTestDirectPath("tls:"+tlsChan, "tls", nil, tlsChan, 214, true, now) // 3.24x cross-transport
+	ps.directPaths = map[string]*directPath{
+		dpUDP.key: dpUDP,
+		dpTLS.key: dpTLS,
+	}
+	e.syncPrimaryMirrorLocked(ps, dpTLS)
+
+	// 2. 214ms TLS vs 66ms UDP (3.24x cross-transport) MUST NOT be flagged excessive or evicted/demoted.
+	if e.isDirectPathExcessiveLatencyLocked(ps, dpTLS, now) {
+		e.mu.Unlock()
+		t.Fatalf("214ms TLS vs 66ms UDP (3.24x cross-transport) must NOT be treated as excessive latency")
+	}
+	if !e.isDualDirectActiveLocked(ps, now) {
+		e.mu.Unlock()
+		t.Fatalf("expected 66ms UDP + 214ms TLS to coexist in dual-active SWRR")
+	}
+	closeTLS, _, promUDP := e.reconcileDirectPathsLocked(ps, now)
+	if len(closeTLS) != 0 || promUDP {
+		e.mu.Unlock()
+		t.Fatalf("3.24x cross-transport TLS must NOT be demoted/evicted: closeTLS=%v promUDP=%v", closeTLS, promUDP)
+	}
+
+	// Same-transport 3.24x (66ms UDP vs 214ms slow UDP detour) MUST still be auto-ignored!
+	detourAddr := &net.UDPAddr{IP: net.ParseIP("190.104.116.51"), Port: 16000}
+	dpDetourUDP := makeTestDirectPath("udp:"+detourAddr.String(), "udp", detourAddr, "", 214, true, now)
+	ps.directPaths[dpDetourUDP.key] = dpDetourUDP
+	if !e.isDirectPathExcessiveLatencyLocked(ps, dpDetourUDP, now) {
+		e.mu.Unlock()
+		t.Fatalf("214ms slow UDP detour vs 66ms direct UDP (3.24x same-transport) MUST be auto-ignored")
+	}
+
+	// 3. peerPowerSave peer: standby path lastPong 35s ago MUST stay alive (pong timeout ~98s, not 25s).
+	_, psPub, _ := crypto.GenerateKeyPair()
+	psLeaf := e.getOrCreatePeerLocked(psPub)
+	psLeaf.ip = "192.168.37.25"
+	psLeaf.peerPowerSave = true
+	leafUDP := &net.UDPAddr{IP: net.ParseIP("219.142.146.144"), Port: 31353}
+	dpLeaf := makeTestDirectPath("udp:"+leafUDP.String(), "udp", leafUDP, "", 35, true, now)
+	dpLeaf.lastPongAt = now.Add(-35 * time.Second)
+	psLeaf.directPaths = map[string]*directPath{dpLeaf.key: dpLeaf}
+	if !e.isDirectPathAliveLocked(psLeaf, dpLeaf, now) {
+		e.mu.Unlock()
+		t.Fatalf("peerPowerSave standby path 35s since lastPong must stay alive (timeout=%v)",
+			e.peerDirectPongTimeoutLocked(psLeaf))
+	}
+	e.mu.Unlock()
+}
