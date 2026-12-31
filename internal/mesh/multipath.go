@@ -796,7 +796,8 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			dp.loss.rate() >= 0.01 || dp.loss.fastRate() >= 0.01 {
 			e.recordTransportInstabilityLocked(ps, dp.transport, now)
 		}
-		if dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge) {
+		healthy := e.isDirectPathHealthyLocked(ps, dp, now)
+		if healthy && dp.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge) {
 			if !dp.provenLogged {
 				dp.provenLogged = true
 				if len(ps.directPaths) > 1 {
@@ -816,7 +817,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 				provenUDPBest = dp
 			}
 		}
-		if e.isDirectPathHealthyLocked(ps, dp, now) {
+		if healthy {
 			// A path is verified only after it has received at least one real MsgPong (rttMs > 0).
 			if dp.rttMs > 0 {
 				if verifiedHealthyBest == nil || e.isPathBetterLocked(dp, verifiedHealthyBest, now) {
@@ -844,6 +845,7 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 	primaryHealthy := primary != nil && e.isDirectPathHealthyLocked(ps, primary, now)
 	excessiveCooldownOK := ps.lastLinkSwitch.IsZero() || now.Sub(ps.lastLinkSwitch) >= 30*time.Second
 	primaryExcessiveLatency := primaryHealthy && bestHealthyRef != nil && bestHealthyRef != primary &&
+		bestHealthyRef.failStreak == 0 && bestHealthyRef.largeFailStreak == 0 &&
 		(bestHealthyRef.largeOK || !primary.largeOK) &&
 		e.isPathLatencyExcessiveLocked(primary, bestHealthyRef) &&
 		excessiveCooldownOK
@@ -858,10 +860,11 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		} else if !primaryAlive && aliveFallbackBest != nil {
 			candidate = aliveFallbackBest
 		}
-		// Never promote a much slower candidate (>=3x worse RTT) over a still-alive,
-		// large-packet-capable primary with much lower latency.
-		if candidate != nil && primaryAlive && primary.largeOK && primary.rttMs > 0 &&
-			candidate.rttMs > primary.rttMs*3 {
+		// Never promote an excessively slower candidate over a still-alive primary that is
+		// not genuinely large-packet blackholed (prevents 154ms UDP <-> 3564ms TLS 4s ping-pong).
+		if candidate != nil && primaryAlive && primary.rttMs > 0 && candidate.rttMs > 0 &&
+			primary.largeFailStreak < largeProbeFailThreshold &&
+			(e.isPathLatencyExcessiveLocked(candidate, primary) || candidate.rttMs > primary.rttMs*3) {
 			candidate = nil
 		}
 	} else if dualDirectActive {
@@ -927,29 +930,37 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		primary = candidate
 		primaryKey = candidate.key
 		ws, hasWG := e.wgStatsCache[ps.pubKey.Base64()]
-		if candidate.transport == "tls" {
-			if ps.ip != "" && ps.linkMode != "direct-tls" && ps.linkMode != "relay" {
-				ps.linkMode = "direct-tls"
+		// When both UDP and TLS are active concurrently over the same local loopback proxy
+		// (dualDirectActive) and ps.linkMode is already a loopback direct mode, keep linkMode
+		// stable instead of flipping direct-nat <-> direct-tls and bumping linkSwitchCount.
+		keepDualLoopbackMode := dualDirectActive &&
+			(ps.linkMode == "direct-nat" || ps.linkMode == "direct-tls") &&
+			isLoopbackEndpoint(ps.activeEndpoint)
+		if !keepDualLoopbackMode {
+			if candidate.transport == "tls" {
+				if ps.ip != "" && ps.linkMode != "direct-tls" && ps.linkMode != "relay" {
+					ps.linkMode = "direct-tls"
+					ps.activeRelay = crypto.Key{}
+					ps.activeRelayPath = nil
+					e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
+					ps.lastLinkSwitch = now
+					ps.linkSwitchCount++
+					promotedToTLS = true
+				} else if ps.ip != "" && ps.linkMode == "direct-tls" {
+					e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
+					if !candidate.unstable && candidate.rttMs > 0 {
+						promotedToTLS = true
+					}
+				}
+			} else if ps.ip != "" && ps.linkMode == "direct-tls" {
+				ps.linkMode = "direct-nat"
 				ps.activeRelay = crypto.Key{}
 				ps.activeRelayPath = nil
 				e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
 				ps.lastLinkSwitch = now
 				ps.linkSwitchCount++
-				promotedToTLS = true
-			} else if ps.ip != "" && ps.linkMode == "direct-tls" {
-				e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
-				if !candidate.unstable && candidate.rttMs > 0 {
-					promotedToTLS = true
-				}
+				promotedToUDP = true
 			}
-		} else if ps.ip != "" && ps.linkMode == "direct-tls" {
-			ps.linkMode = "direct-nat"
-			ps.activeRelay = crypto.Key{}
-			ps.activeRelayPath = nil
-			e.resetDataPlaneProgressLocked(ps, ws, hasWG, now)
-			ps.lastLinkSwitch = now
-			ps.linkSwitchCount++
-			promotedToUDP = true
 		}
 		log.Printf("[multipath] peer=%s (%s) PROMOTE primary %s -> %s (proven=%v bytes=%d pkts=%d age=%s rtt=%dms)",
 			ps.pubKey.Short(), ps.ip, oldKey, candidate.key,

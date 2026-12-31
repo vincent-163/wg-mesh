@@ -2078,3 +2078,167 @@ func TestDualDirectStandbyUDPRedialAndBurstGrace(t *testing.T) {
 	}
 	eng.mu.Unlock()
 }
+
+// TestDualDirectNoLinkModeFlipAndExcessiveLatencyPromoteGuard verifies:
+//  1. When dualDirectActive is true on a loopback direct-nat/direct-tls peer, reconciling primary
+//     between UDP and TLS keeps linkMode stable without bumping linkSwitchCount or flipping modes.
+//  2. An excessively slower path (e.g. 3564ms TLS) MUST NOT be promoted over a still-alive lower-RTT
+//     UDP path (e.g. 154ms) when the UDP path is not large-packet blackholed (even if largeOK=false).
+//  3. Short-lived relay -> direct-nat -> direct_nat_degraded -> relay cycles apply exponential
+//     reclaim backoff (2m -> 5m -> 10m -> 20m) and reset after stable direct survival.
+func TestDualDirectNoLinkModeFlipAndExcessiveLatencyPromoteGuard(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:      psk,
+		Hostname: "dual-stability-guard",
+		Subnet:   "192.168.37.0/24",
+		StateDir: t.TempDir(),
+		DryRunWG: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+
+	// 1. dualDirectActive loopback mode stability on PROMOTE
+	peerA := makeTestKey(241)
+	psA := eng.getOrCreatePeerLocked(peerA)
+	psA.ip = "192.168.37.7"
+	psA.linkMode = "direct-nat"
+	psA.activeEndpoint = "127.0.0.1:36507"
+	psA.udpLastUnstableAt = now.Add(-30 * time.Second)
+	psA.tlsLastUnstableAt = now.Add(-30 * time.Second)
+
+	udpAddrA := &net.UDPAddr{IP: net.IPv4(74, 211, 104, 103), Port: 51831}
+	tlsChanA := "in:e5f0c9dce22968ba"
+	udpSessA := &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: peerA, LocalIndex: 9601, IsPQFull: true, CreatedAt: now},
+		remoteAddr: udpAddrA,
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	tlsSessA := &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerA, LocalIndex: 9602, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsChanA,
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	dpUDPA, _ := eng.upsertDirectPathLocked(psA, udpSessA, now)
+	dpTLSA, _ := eng.upsertDirectPathLocked(psA, tlsSessA, now)
+	dpUDPA.createdAt = now.Add(-10 * time.Minute)
+	dpUDPA.lastPongAt = now
+	dpUDPA.rttMs = 66
+	dpUDPA.largeOK = true
+	dpUDPA.consecDataBytes = eng.pathMinProvenBytes * 2
+	dpUDPA.consecDataPkts = eng.pathMinProvenPkts * 2
+
+	dpTLSA.createdAt = now.Add(-10 * time.Minute)
+	dpTLSA.lastPongAt = now
+	dpTLSA.rttMs = 70
+	dpTLSA.largeOK = true
+	dpTLSA.consecDataBytes = eng.pathMinProvenBytes * 2
+	dpTLSA.consecDataPkts = eng.pathMinProvenPkts * 2
+	dpTLSA.failStreak = 3 // primary TLS momentarily unhealthy -> promotes UDP
+
+	psA.directSession = tlsSessA
+	psA.lastDirectPong = now
+	psA.directFailStreak = 3
+	swBefore := psA.linkSwitchCount
+	_, promTLS, promUDP := eng.reconcileDirectPathsLocked(psA, now)
+	if promTLS || promUDP {
+		t.Fatalf("expected no loopback mode flip during dualDirectActive promote, got promTLS=%v promUDP=%v", promTLS, promUDP)
+	}
+	if psA.linkMode != "direct-nat" || psA.linkSwitchCount != swBefore {
+		t.Fatalf("expected linkMode=direct-nat and linkSwitchCount=%d unchanged, got mode=%s sw=%d", swBefore, psA.linkMode, psA.linkSwitchCount)
+	}
+	if psA.directSession != udpSessA {
+		t.Fatalf("expected primary mirror updated to udpSessA")
+	}
+
+	// 2. Excessively slow TLS (3564ms) MUST NOT beat alive 154ms UDP even when primary.largeOK=false
+	peerB := makeTestKey(242)
+	psB := eng.getOrCreatePeerLocked(peerB)
+	psB.ip = "192.168.37.29"
+	psB.linkMode = "direct-nat"
+	psB.activeEndpoint = "127.0.0.1:41000"
+
+	udpAddrB := &net.UDPAddr{IP: net.IPv4(219, 142, 146, 103), Port: 25989}
+	tlsChanB := "in:24201e37b2ad6b48"
+	udpSessB := &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: peerB, LocalIndex: 9611, IsPQFull: true, CreatedAt: now},
+		remoteAddr: udpAddrB,
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	tlsSessB := &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peerB, LocalIndex: 9612, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: tlsChanB,
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	dpUDPB, _ := eng.upsertDirectPathLocked(psB, udpSessB, now)
+	dpTLSB, _ := eng.upsertDirectPathLocked(psB, tlsSessB, now)
+	dpUDPB.createdAt = now.Add(-10 * time.Minute)
+	dpUDPB.lastPongAt = now
+	dpUDPB.rttMs = 154
+	dpUDPB.largeOK = false
+	dpUDPB.largeFailStreak = 0
+	dpUDPB.failStreak = 2 // triggers !primaryHealthy while primaryAlive=true and not large-packet blackholed
+
+	dpTLSB.createdAt = now.Add(-10 * time.Minute)
+	dpTLSB.lastPongAt = now
+	dpTLSB.rttMs = 3564
+	dpTLSB.largeOK = true
+	dpTLSB.consecDataBytes = eng.pathMinProvenBytes * 2
+	dpTLSB.consecDataPkts = eng.pathMinProvenPkts * 2
+
+	psB.directSession = udpSessB
+	psB.lastDirectPong = now
+	psB.directFailStreak = 2
+	eng.reconcileDirectPathsLocked(psB, now)
+	if psB.directSession != udpSessB {
+		t.Fatalf("3564ms TLS must NOT preempt alive 154ms UDP path when not large-packet blackholed")
+	}
+
+	// If primary UDP becomes genuinely large-packet blackholed, TLS CAN take over.
+	dpUDPB.largeFailStreak = largeProbeFailThreshold
+	eng.reconcileDirectPathsLocked(psB, now)
+	if psB.directSession != tlsSessB {
+		t.Fatalf("expected large-packet-blackholed UDP to fail over to healthy TLS")
+	}
+
+	// 3. Direct degraded -> relay rapid-collapse exponential backoff (2m -> 5m -> 10m -> 20m)
+	peerC := makeTestKey(243)
+	psC := eng.getOrCreatePeerLocked(peerC)
+	psC.ip = "192.168.37.24"
+	cur := now
+	eng.recordDirectDegradedToRelayLocked(psC, cur)
+	if psC.relayBetterReclaimFails != 0 || !psC.directReclaimNotBefore.IsZero() {
+		t.Fatalf("first non-reclaimed direct_nat_degraded must not apply backoff")
+	}
+	wantBackoffs := []time.Duration{2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 20 * time.Minute}
+	for i, want := range wantBackoffs {
+		cur = cur.Add(30 * time.Second)
+		eng.recordDirectReclaimLocked(psC, cur)
+		cur = cur.Add(24 * time.Second) // collapses in 24s like real SH<->JS P2P
+		eng.recordDirectDegradedToRelayLocked(psC, cur)
+		got := psC.directReclaimNotBefore.Sub(cur)
+		if got != want {
+			t.Fatalf("degrade step %d: expected backoff=%v, got %v (fails=%d)", i+1, want, got, psC.relayBetterReclaimFails)
+		}
+	}
+	// Stable direct survival >= 6m resets backoff to 0
+	cur = cur.Add(21 * time.Minute)
+	eng.recordDirectReclaimLocked(psC, cur)
+	cur = cur.Add(10 * time.Minute)
+	eng.recordDirectDegradedToRelayLocked(psC, cur)
+	if psC.relayBetterReclaimFails != 0 || !psC.directReclaimNotBefore.IsZero() {
+		t.Fatalf("stable direct survival should reset direct_nat_degraded backoff")
+	}
+}

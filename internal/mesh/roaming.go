@@ -227,6 +227,7 @@ func (e *Engine) handleNetworkSwitch(reason string, egressChanged bool) {
 		}
 		ps.directTLSFailedUntil = time.Time{}
 		ps.directUDPFailedUntil = time.Time{}
+		ps.reclaimedFromRelay = false
 		ps.reclaimedFromRelayBetter = false
 		ps.relayBetterReclaimFails = 0
 		ps.directReclaimNotBefore = time.Time{}
