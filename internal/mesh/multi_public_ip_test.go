@@ -250,3 +250,66 @@ func TestMultiPublicIPPeerCapPreservesFastPaths(t *testing.T) {
 	}
 	e.mu.Unlock()
 }
+
+// TestSatelliteHighRTTPathsUsePureRelativeShortestPath verifies there is NO absolute RTT floor
+// that would hurt high-latency satellite links (e.g. 700ms GEO UDP + 850ms GEO TLS coexist and
+// share traffic cleanly, while an 1850ms double-hop detour is auto-ignored relative to 700ms).
+func TestSatelliteHighRTTPathsUsePureRelativeShortestPath(t *testing.T) {
+	e := newMultiIPTestEngine(t, "192.168.37.2")
+	_, peerPub, _ := crypto.GenerateKeyPair()
+	now := time.Now()
+
+	satUDP := &net.UDPAddr{IP: net.ParseIP("198.51.100.10"), Port: 51831}
+	detourUDP := &net.UDPAddr{IP: net.ParseIP("190.104.116.50"), Port: 15000}
+	satTLS := "out:198.51.100.10:443"
+
+	e.mu.Lock()
+	ps := e.getOrCreatePeerLocked(peerPub)
+	ps.ip = "192.168.37.40"
+	ps.linkMode = "direct-nat"
+	ps.udpLastUnstableAt = now
+
+	dpSatUDP := makeTestDirectPath("udp:"+satUDP.String(), "udp", satUDP, "", 700, true, now)
+	dpSatTLS := makeTestDirectPath("tls:"+satTLS, "tls", nil, satTLS, 850, true, now)
+	dpDetour := makeTestDirectPath("udp:"+detourUDP.String(), "udp", detourUDP, "", 1850, true, now)
+	ps.directPaths = map[string]*directPath{
+		dpSatUDP.key: dpSatUDP,
+		dpSatTLS.key: dpSatTLS,
+		dpDetour.key: dpDetour,
+	}
+	e.syncPrimaryMirrorLocked(ps, dpSatUDP)
+
+	if e.isDirectPathExcessiveLatencyLocked(ps, dpSatTLS, now) {
+		e.mu.Unlock()
+		t.Fatalf("850ms satellite TLS vs 700ms satellite UDP (1.21x) must NOT be ignored")
+	}
+	if !e.isDirectPathExcessiveLatencyLocked(ps, dpDetour, now) {
+		e.mu.Unlock()
+		t.Fatalf("1850ms detour vs 700ms satellite UDP (2.64x) MUST be auto-ignored")
+	}
+	if !e.isDualDirectActiveLocked(ps, now) {
+		e.mu.Unlock()
+		t.Fatalf("expected 700ms UDP + 850ms TLS satellite pair to enable dual-active SWRR")
+	}
+
+	udpHits, tlsHits, detourHits := 0, 0, 0
+	for i := 0; i < 40; i++ {
+		p, dup, _ := e.selectOutboundDirectPathsForPacketLocked(ps, 1200, false, now)
+		if p == dpSatUDP {
+			udpHits++
+		} else if p == dpSatTLS {
+			tlsHits++
+		} else if p == dpDetour {
+			detourHits++
+		}
+		if dup == dpDetour {
+			e.mu.Unlock()
+			t.Fatalf("1850ms detour must not receive duplicate packets")
+		}
+	}
+	if udpHits == 0 || tlsHits == 0 || detourHits != 0 {
+		e.mu.Unlock()
+		t.Fatalf("expected satellite UDP+TLS SWRR with 0 detour hits, got udp=%d tls=%d detour=%d", udpHits, tlsHits, detourHits)
+	}
+	e.mu.Unlock()
+}

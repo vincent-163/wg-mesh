@@ -27,16 +27,16 @@ const (
 	dualTransportInstabilityWindow = 30 * time.Minute
 	dualPathMinViableWeightRatio   = 0.05 // exclude paths >20x worse than best in per-packet SWRR
 
-	// High-latency route auto-ignore thresholds relative to a healthy lower-latency reference path:
-	// a route with RTT >= 350ms is automatically ignored for data traffic / SWRR / primary promotion /
-	// standby rekey whenever another healthy path is much faster (at least +150ms delta, >=1.5x
-	// effective cost, and either >=2x raw RTT or >=400ms absolute RTT). If all fast paths die or
-	// degrade severely, the slower path automatically becomes eligible as fallback!
-	highLatencyMinRTTMs       = 350
-	highLatencyAbsDeltaMs     = 150
-	highLatencyRelRatio       = 2
-	highLatencyHighAbsFloorMs = 400
-	highLatencyStandbyProbe   = 30 * time.Second
+	// Relative high-latency auto-ignore ratios (ZERO absolute RTT thresholds so high-RTT
+	// uplinks such as GEO/MEO satellite links work seamlessly by pure shortest-path comparison):
+	//  - Against a clean shortest path (loss < 4%): ignore any route >= 2.5x worse in both raw
+	//    RTT and effective cost (RTT / (1-loss)^2).
+	//  - Against a lossy shortest path (loss >= 4%): ignore any route >= 4x worse in both raw
+	//    RTT and effective cost (preserving smooth SWRR across moderately asymmetric unstable paths).
+	highLatencyCleanRatioNum = 5 // 5/2 = 2.5x
+	highLatencyCleanRatioDen = 2
+	highLatencyLossyRatio    = 4 // 4x
+	highLatencyStandbyProbe  = 30 * time.Second
 )
 
 // directPath tracks one live direct transport connection (either UDP or REALITY-PSK TLS)
@@ -531,9 +531,8 @@ func (e *Engine) recordTransportInstabilityLocked(ps *peerState, transport strin
 }
 
 // isPathLatencyExcessiveLocked reports whether cand's measured latency & effective cost are
-// excessively worse than a healthy lower-latency reference path ref.
-// Used to automatically ignore high-RTT detours (e.g. 500ms forwarders when a 40-180ms path is
-// healthy) while still allowing fast/clean forwarders and emergency fallback when fast paths fail.
+// excessively worse than a healthy lower-latency reference path ref using PURE relative ratios
+// (no absolute millisecond threshold, so high-RTT satellite uplinks work seamlessly by shortest-path).
 func (e *Engine) isPathLatencyExcessiveLocked(cand, ref *directPath) bool {
 	if cand == nil || ref == nil || cand == ref {
 		return false
@@ -541,10 +540,8 @@ func (e *Engine) isPathLatencyExcessiveLocked(cand, ref *directPath) bool {
 	if cand.rttMs <= 0 || ref.rttMs <= 0 {
 		return false
 	}
-	if cand.rttMs < highLatencyMinRTTMs || cand.rttMs < ref.rttMs+highLatencyAbsDeltaMs {
-		return false
-	}
-	refEff := effectiveEdgeCostMs(ref.rttMs, ref.loss.rate())
+	refLoss := ref.loss.rate()
+	refEff := effectiveEdgeCostMs(ref.rttMs, refLoss)
 	candEff := effectiveEdgeCostMs(cand.rttMs, cand.loss.rate())
 	if refEff <= 0 {
 		refEff = ref.rttMs
@@ -552,13 +549,12 @@ func (e *Engine) isPathLatencyExcessiveLocked(cand, ref *directPath) bool {
 	if candEff <= 0 {
 		candEff = cand.rttMs
 	}
-	if cand.rttMs >= ref.rttMs*highLatencyRelRatio && candEff >= refEff*highLatencyRelRatio {
-		return true
+	if refLoss < lossRecoveryMaxThreshold {
+		return cand.rttMs*highLatencyCleanRatioDen >= ref.rttMs*highLatencyCleanRatioNum &&
+			candEff*highLatencyCleanRatioDen >= refEff*highLatencyCleanRatioNum
 	}
-	if cand.rttMs >= highLatencyHighAbsFloorMs && candEff*2 >= refEff*3 {
-		return true
-	}
-	return false
+	return cand.rttMs >= ref.rttMs*highLatencyLossyRatio &&
+		candEff >= refEff*highLatencyLossyRatio
 }
 
 // bestHealthyDirectRefLocked returns the lowest-effective-cost healthy measured directPath
@@ -841,10 +837,10 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		} else if !primaryAlive && aliveFallbackBest != nil {
 			candidate = aliveFallbackBest
 		}
-		// Never promote a severely congested candidate (e.g. 4000-5000ms RTT spike) over a still-alive,
+		// Never promote a much slower candidate (>=3x worse RTT) over a still-alive,
 		// large-packet-capable primary with much lower latency.
 		if candidate != nil && primaryAlive && primary.largeOK && primary.rttMs > 0 &&
-			candidate.rttMs > 2500 && candidate.rttMs > primary.rttMs*3 {
+			candidate.rttMs > primary.rttMs*3 {
 			candidate = nil
 		}
 	} else if dualDirectActive {
@@ -889,7 +885,6 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 			candEff := effectiveEdgeCostMs(provenBest.rttMs, candLoss)
 			lossPromotion := provenBest.largeOK &&
 				candLoss < lossDegradedThreshold &&
-				(provenBest.rttMs <= 0 || provenBest.rttMs < 2000) &&
 				primLoss >= lossDegradedThreshold &&
 				candLoss+lossImprovementMinDelta < primLoss &&
 				candEff+30 < primEff &&
@@ -1034,7 +1029,7 @@ func (e *Engine) isPathBetterLocked(a, b *directPath, now time.Time) bool {
 	if a.largeOK != b.largeOK {
 		return a.largeOK
 	}
-	// Never let an excessively high-latency path beat a much faster responsive path solely
+	// Never let a relatively much slower path beat a faster responsive path solely
 	// because it accumulated historical proven bytes or uses a preferred transport.
 	if a.rttMs > 0 && b.rttMs > 0 {
 		if e.isPathLatencyExcessiveLocked(a, b) {
@@ -1045,10 +1040,10 @@ func (e *Engine) isPathBetterLocked(a, b *directPath, now time.Time) bool {
 		}
 		aEff := effectiveEdgeCostMs(a.rttMs, a.loss.rate())
 		bEff := effectiveEdgeCostMs(b.rttMs, b.loss.rate())
-		if aEff >= 1500 && aEff >= bEff*3 {
+		if aEff >= bEff*3 {
 			return false
 		}
-		if bEff >= 1500 && bEff >= aEff*3 {
+		if bEff >= aEff*3 {
 			return true
 		}
 	}

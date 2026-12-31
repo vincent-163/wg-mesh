@@ -6552,11 +6552,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 				canReclaimHealthyRelay = canReclaimHealthyRelay && relaySwitchCooldown && ps.directBetterStreak >= directBetterStreakRequired
 			}
 			// If the current relay died/degraded, fail over to direct immediately UNLESS direct is
-			// currently in stall backoff (or reporting an extreme post-stall >2.5s RTT outlier) AND
-			// an alternate healthy relay path is available.
+			// currently in stall backoff (or >=3x worse effective cost than an alternate healthy relay).
 			hasAlternateRelay := relayAvailable && !relayPathEqual(bestRelayPath, curPath)
-			directExtremeRTT := ps.directRTTMs > 2500
-			canEmergencyFailoverToDirect := !curRelayHealthy && ((!directBlockedByBackoff && !directExtremeRTT) || !hasAlternateRelay)
+			directMuchSlowerThanAltRelay := hasAlternateRelay && bestRelayScore > 0 && directEffCost > bestRelayScore*3
+			canEmergencyFailoverToDirect := !curRelayHealthy && ((!directBlockedByBackoff && !directMuchSlowerThanAltRelay) || !hasAlternateRelay)
 
 			if directCtrlHealthy && (canEmergencyFailoverToDirect || canReclaimHealthyRelay) {
 				if directIsTLS {
