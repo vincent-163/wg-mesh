@@ -389,3 +389,113 @@ func TestHighLatencyStandbyDoesNotStarveOrPingPong(t *testing.T) {
 	}
 	e.mu.Unlock()
 }
+
+// TestSameTransport2xShortestPathAndPrimaryProtection verifies three Plane 38 regressions:
+//  1. Under moderate UDP loss (e.g. 15% ISP QoS loss), a >=2x slower same-transport detour
+//     (e.g. 333ms vs 136ms, eff 392ms vs 160ms) MUST be auto-ignored by pure shortest-path
+//     without double-counting ref's loss, while a genuinely cleaner backup rescuing a 40%-loss
+//     primary (eff 333ms < 2*227ms) remains eligible!
+//  2. reconcileDirectPathsLocked must NEVER promote a >3x slower same-transport detour (e.g.
+//     525ms vs 16ms or 446ms vs 145ms) over a still-alive primary (even on transient large-probe
+//     failure) or over a briefly bursting primary (<45s) when the detour is unproven.
+//  3. handleControlMsgOn must NOT let a non-primary competing UDP path or a foreign-port
+//     observation overwrite a fresh static-port e.observedEndpoint.
+func TestSameTransport2xShortestPathAndPrimaryProtection(t *testing.T) {
+	e := newMultiIPTestEngine(t, "192.168.38.2")
+	e.cfg.ControlPort = 51821
+	_, peerPub, _ := crypto.GenerateKeyPair()
+	now := time.Now()
+
+	realUDP := &net.UDPAddr{IP: net.ParseIP("74.211.104.103"), Port: 51821}
+	detourUDP := &net.UDPAddr{IP: net.ParseIP("190.104.121.254"), Port: 20841}
+
+	e.mu.Lock()
+	ps := e.getOrCreatePeerLocked(peerPub)
+	ps.ip = "192.168.38.7"
+	ps.linkMode = "direct-nat"
+	ps.udpLastUnstableAt = now
+
+	dpReal := makeTestDirectPath("udp:"+realUDP.String(), "udp", realUDP, "", 136, true, now)
+	dpDetour := makeTestDirectPath("udp:"+detourUDP.String(), "udp", detourUDP, "", 333, true, now)
+	// Simulate 15% ISP UDP loss on BOTH paths (refEff ~160ms, candEff ~392ms -> 2.45x >= 2x).
+	for i := 0; i < 20; i++ {
+		dpReal.loss.observe(i%7 == 0, 1.0, now)
+		dpDetour.loss.observe(i%7 == 0, 1.0, now)
+	}
+	ps.directPaths = map[string]*directPath{
+		dpReal.key:   dpReal,
+		dpDetour.key: dpDetour,
+	}
+	e.syncPrimaryMirrorLocked(ps, dpReal)
+
+	// 1a. 333ms vs 136ms at 15% loss MUST be auto-ignored (not dual-active [2u+0t]!).
+	if !e.isDirectPathExcessiveLatencyLocked(ps, dpDetour, now) {
+		e.mu.Unlock()
+		t.Fatalf("expected 333ms vs 136ms same-transport UDP at 15%% loss to be auto-ignored")
+	}
+	if e.isDualDirectActiveLocked(ps, now) {
+		e.mu.Unlock()
+		t.Fatalf("expected dual-active SWRR to ignore 2.45x slower same-transport UDP detour")
+	}
+
+	// 1b. If realUDP genuinely degrades to 40% loss while a clean 0%-loss 333ms backup exists,
+	//     candEff (333ms) < 2 * refEff (2 * 227ms = 454ms) -> backup rescues traffic cleanly!
+	dpCleanBackup := makeTestDirectPath("udp:198.51.100.77:51821", "udp", &net.UDPAddr{IP: net.ParseIP("198.51.100.77"), Port: 51821}, "", 333, true, now)
+	dpRealDying := makeTestDirectPath("udp:"+realUDP.String(), "udp", realUDP, "", 136, true, now)
+	for i := 0; i < 20; i++ {
+		dpRealDying.loss.observe(i < 8, 1.0, now) // 40% loss
+	}
+	if e.isPathLatencyExcessiveLocked(dpCleanBackup, dpRealDying) {
+		e.mu.Unlock()
+		t.Fatalf("clean 333ms backup must NOT be ignored when 136ms primary suffers 40%% loss")
+	}
+
+	// 2a. Transient large-probe failure on alive 16ms primary must NOT promote 525ms (33x) detour!
+	dpFast16 := makeTestDirectPath("udp:49.71.147.231:47775", "udp", &net.UDPAddr{IP: net.ParseIP("49.71.147.231"), Port: 47775}, "", 16, true, now)
+	dpFast16.largeFailStreak = largeProbeFailThreshold
+	dpFast16.largeOK = false
+	dpFast16.unstable = true
+	dpSlow525 := makeTestDirectPath("udp:190.104.124.255:40244", "udp", &net.UDPAddr{IP: net.ParseIP("190.104.124.255"), Port: 40244}, "", 525, true, now)
+	dpSlow525.consecDataBytes = 0
+	dpSlow525.consecDataPkts = 0
+	ps.directPaths = map[string]*directPath{
+		dpFast16.key:  dpFast16,
+		dpSlow525.key: dpSlow525,
+	}
+	e.syncPrimaryMirrorLocked(ps, dpFast16)
+	e.reconcileDirectPathsLocked(ps, now)
+	if ps.directSession != dpFast16.session {
+		e.mu.Unlock()
+		t.Fatalf("reconcileDirectPathsLocked promoted 525ms detour over alive 16ms primary on large-probe failure")
+	}
+
+	// 2b. Brief UDP burst (!primaryAlive but lastPong < 45s) must NOT promote unproven 525ms detour!
+	dpFast16.failStreak = 4
+	dpFast16.lastPongAt = now.Add(-16 * time.Second)
+	e.reconcileDirectPathsLocked(ps, now)
+	if ps.directSession != dpFast16.session {
+		e.mu.Unlock()
+		t.Fatalf("reconcileDirectPathsLocked promoted unproven 525ms detour during 16s burst grace")
+	}
+
+	// 3. Static-port observedEndpoint must NOT be overwritten by a foreign-port secondary path report.
+	e.observedEndpoint = "74.211.104.103:51821"
+	e.observedEndpointAt = now
+	ps.directPaths = map[string]*directPath{
+		dpReal.key:   dpReal,
+		dpDetour.key: dpDetour,
+	}
+	e.syncPrimaryMirrorLocked(ps, dpReal)
+	e.mu.Unlock()
+
+	e.handleControlMsgOn(peerPub, crypto.Key{}, detourUDP, "", crypto.Key{}, &ControlMsg{
+		Type:            MsgPong,
+		ObservedAddress: "190.104.121.254:20841",
+	})
+	e.mu.Lock()
+	gotObs := e.observedEndpoint
+	e.mu.Unlock()
+	if gotObs != "74.211.104.103:51821" {
+		t.Fatalf("static-port observedEndpoint overwritten by foreign-port secondary UDP path: got %q, want 74.211.104.103:51821", gotObs)
+	}
+}

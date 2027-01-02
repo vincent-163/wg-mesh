@@ -460,3 +460,84 @@ func TestRelayedRegisterDoesNotHijackHealthyOptimizedRelay(t *testing.T) {
 			gotRelay.Short(), gotPath, aliPub.Short())
 	}
 }
+
+func TestMetricsLoggerSuppressesRelayLabelFlipAndFallsBackToGz(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2027, 1, 2, 1, 0, 0, 0, time.UTC)
+	ml, err := newMetricsLogger(dir, 30*time.Second, 24*time.Hour, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ml.nowFn = func() time.Time { return now }
+	defer ml.Close()
+
+	snap1 := StatusSnapshot{
+		Hostname: "netcup-us",
+		LocalIP:  "192.168.37.32",
+		Peers: []PeerStatus{
+			{
+				PublicKey:       "peer1pubkey123456",
+				IP:              "192.168.37.21",
+				Hostname:        "opi21",
+				LinkMode:        "relay:0MqjNPC0L9TH...",
+				PQState:         "pq-1rtt",
+				LinkSwitchCount: 5,
+			},
+		},
+	}
+	ml.RecordSample(snap1)
+
+	// Cosmetic flip relay:<pub> -> relay-tls:<pub> with sw_delta==0 MUST NOT emit link_switch!
+	now = now.Add(30 * time.Second)
+	snap2 := snap1
+	snap2.Peers = append([]PeerStatus(nil), snap1.Peers...)
+	snap2.Peers[0].LinkMode = "relay-tls:0MqjNPC0L9TH..."
+	ml.RecordSample(snap2)
+
+	// Real relay change with sw_delta==0 MUST still emit link_switch!
+	now = now.Add(30 * time.Second)
+	snap3 := snap2
+	snap3.Peers = append([]PeerStatus(nil), snap2.Peers...)
+	snap3.Peers[0].LinkMode = "relay-tls:DHRr7+LTrtHD..."
+	ml.RecordSample(snap3)
+
+	// Test streamMetricsFile .gz fallback when .jsonl is rotated into .jsonl.gz concurrently.
+	hourName := "metrics-20270102-01.jsonl"
+	rawPath := filepath.Join(dir, hourName)
+	ml.Close()
+	if err := compressFileToGzip(rawPath); err != nil {
+		t.Fatalf("compressFileToGzip: %v", err)
+	}
+	var out bytes.Buffer
+	n, err := streamMetricsFile(metricsFileEntry{
+		name:       hourName,
+		path:       rawPath,
+		hourStr:    "20270102-01",
+		hourTime:   time.Date(2027, 1, 2, 1, 0, 0, 0, time.UTC),
+		compressed: false,
+	}, 0, &out, false)
+	if err != nil {
+		t.Fatalf("streamMetricsFile gz fallback err: %v", err)
+	}
+	if n == 0 {
+		t.Fatalf("expected streamMetricsFile .gz fallback to stream records, got 0")
+	}
+
+	linkSwitches := 0
+	sc := bufio.NewScanner(&out)
+	for sc.Scan() {
+		var r MetricsRecord
+		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Type == "event" && r.Event != nil && r.Event.Kind == "link_switch" {
+			linkSwitches++
+			if r.Event.From == "relay:0MqjNPC0L9TH..." && r.Event.To == "relay-tls:0MqjNPC0L9TH..." {
+				t.Fatalf("cosmetic relay<->relay-tls flip for identical chain should have been suppressed")
+			}
+		}
+	}
+	if linkSwitches != 1 {
+		t.Fatalf("expected exactly 1 real relay link_switch event, got %d", linkSwitches)
+	}
+}

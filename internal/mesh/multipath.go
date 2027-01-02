@@ -29,16 +29,16 @@ const (
 
 	// Relative high-latency auto-ignore ratios (ZERO absolute RTT thresholds so high-RTT
 	// uplinks such as GEO/MEO satellite links work seamlessly by pure shortest-path comparison):
-	//  - Same transport (e.g. multiple public UDP IPs or forwarders): ignore >= 2.5x worse vs
-	//    clean (<4% loss) reference, or >= 4x worse vs lossy reference.
+	//  - Same transport (e.g. multiple public UDP IPs or forwarders): ignore when BOTH raw RTT
+	//    and effective cost rtt/(1-loss) are >= 2x worse than the best healthy reference path.
+	//    Because effectiveEdgeCostMs already scales ref upward with ref's loss, a clean backup
+	//    path automatically rescues a genuinely dying primary without double-counting loss.
 	//  - Cross transport (UDP vs REALITY-PSK TLS): TCP/TLS queueing or relay load commonly runs
 	//    2.5-3.5x slower than raw UDP while still serving as the sole loss-resistant second leg,
 	//    so use wider relative ratios (>= 4x clean, >= 6x lossy) before ignoring cross-transport.
 	//  - highLatencyStandbyProbe MUST stay strictly below baseDirectPongTimeout()/2 (~12s < 25s)
 	//    so throttled standby paths never falsely expire as dead_or_expired and trigger reconnect loops.
-	highLatencyCleanRatioNum            = 5 // 5/2 = 2.5x (same transport, clean ref)
-	highLatencyCleanRatioDen            = 2
-	highLatencyLossyRatio               = 4 // 4x (same transport, lossy ref)
+	highLatencySameTransportRatio       = 2 // 2x (same transport, checked on BOTH rttMs and effCostMs)
 	highLatencyCrossTransportCleanRatio = 4 // 4x (UDP vs TLS, clean ref)
 	highLatencyCrossTransportLossyRatio = 6 // 6x (UDP vs TLS, lossy ref)
 	highLatencyStandbyProbe             = 12 * time.Second
@@ -564,12 +564,8 @@ func (e *Engine) isPathLatencyExcessiveLocked(cand, ref *directPath) bool {
 		return cand.rttMs >= ref.rttMs*highLatencyCrossTransportLossyRatio &&
 			candEff >= refEff*highLatencyCrossTransportLossyRatio
 	}
-	if refLoss < lossRecoveryMaxThreshold {
-		return cand.rttMs*highLatencyCleanRatioDen >= ref.rttMs*highLatencyCleanRatioNum &&
-			candEff*highLatencyCleanRatioDen >= refEff*highLatencyCleanRatioNum
-	}
-	return cand.rttMs >= ref.rttMs*highLatencyLossyRatio &&
-		candEff >= refEff*highLatencyLossyRatio
+	return cand.rttMs >= ref.rttMs*highLatencySameTransportRatio &&
+		candEff >= refEff*highLatencySameTransportRatio
 }
 
 // bestHealthyDirectRefLocked returns the lowest-effective-cost healthy measured directPath
@@ -908,12 +904,26 @@ func (e *Engine) reconcileDirectPathsLocked(ps *peerState, now time.Time) (close
 		} else if !primaryAlive && aliveFallbackBest != nil {
 			candidate = aliveFallbackBest
 		}
-		// Never promote an excessively slower candidate over a still-alive primary that is
-		// not genuinely large-packet blackholed (prevents 154ms UDP <-> 3564ms TLS 4s ping-pong).
-		if candidate != nil && primaryAlive && primary.rttMs > 0 && candidate.rttMs > 0 &&
-			primary.largeFailStreak < largeProbeFailThreshold &&
-			(e.isPathLatencyExcessiveLocked(candidate, primary) || candidate.rttMs > primary.rttMs*3) {
-			candidate = nil
+		// Never promote an excessively slower candidate over a still-alive primary (prevents
+		// 154ms UDP <-> 3564ms TLS 4s ping-pong AND 16ms -> 525ms / 145ms -> 446ms high-RTT
+		// forwarder hijacks during transient UDP burst loss or large-probe jitter).
+		// Only allow large-probe failover if candidate passes large probes and stays within 3x RTT;
+		// even during brief (!primaryAlive) UDP burst grace (<45s), hold off promoting an unproven
+		// >3x slower same-transport detour.
+		if candidate != nil && primary != nil && primary.rttMs > 0 && candidate.rttMs > 0 {
+			if primaryAlive {
+				allowLargeRescue := primary.largeFailStreak >= largeProbeFailThreshold &&
+					candidate.largeOK &&
+					(candidate.transport != primary.transport || candidate.rttMs <= primary.rttMs*3)
+				if !allowLargeRescue && (e.isPathLatencyExcessiveLocked(candidate, primary) || candidate.rttMs > primary.rttMs*3) {
+					candidate = nil
+				}
+			} else if candidate.transport == primary.transport &&
+				!primary.lastPongAt.IsZero() && now.Sub(primary.lastPongAt) < 45*time.Second &&
+				!candidate.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge) &&
+				candidate.rttMs > primary.rttMs*3 {
+				candidate = nil
+			}
 		}
 	} else if dualDirectActive {
 		// In dualDirectActive mode, keep ps.directSession (status/control/LSA mirror) aligned with a

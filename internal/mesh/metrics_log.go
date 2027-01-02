@@ -308,12 +308,27 @@ func (ml *MetricsLogger) RecordSample(snap StatusSnapshot) {
 		if seen {
 			if prev.mode != p.Mode {
 				// Suppress noisy observed_transition events caused solely by dual-active UDP+TLS
-				// primary mirror label flips (sw_delta==0 between two direct WAN modes).
+				// primary mirror label flips (sw_delta==0 between two direct WAN modes, or
+				// between relay:<chain> and relay-tls:<chain> for the exact same relay chain).
 				isDirectWAN := func(m string) bool {
 					return m == "direct" || m == "direct-nat" || m == "direct-tls"
 				}
+				sameRelayChainLabelFlip := func(a, b string) bool {
+					stripRelay := func(s string) (string, bool) {
+						if strings.HasPrefix(s, "relay-tls:") {
+							return strings.TrimPrefix(s, "relay-tls:"), true
+						}
+						if strings.HasPrefix(s, "relay:") {
+							return strings.TrimPrefix(s, "relay:"), true
+						}
+						return "", false
+					}
+					ca, oka := stripRelay(a)
+					cb, okb := stripRelay(b)
+					return oka && okb && ca != "" && ca == cb
+				}
 				swDelta := p.Switches - prev.sw
-				if !(swDelta == 0 && isDirectWAN(prev.mode) && isDirectWAN(p.Mode)) {
+				if !(swDelta == 0 && ((isDirectWAN(prev.mode) && isDirectWAN(p.Mode)) || sameRelayChainLabelFlip(prev.mode, p.Mode))) {
 					_ = ml.writeRecordLocked(now, MetricsRecord{
 						TS:   now.Unix(),
 						Type: "event",
@@ -663,6 +678,7 @@ func ReadMetricsHistory(dir string, sinceUnix int64, compress bool, w io.Writer)
 	}
 
 	written := 0
+	streamedGzHours := make(map[string]bool)
 	for _, f := range files {
 		if sinceUnix > 0 {
 			hourEnd := f.hourTime.Add(time.Hour).Unix()
@@ -670,7 +686,10 @@ func ReadMetricsHistory(dir string, sinceUnix int64, compress bool, w io.Writer)
 				continue
 			}
 		}
-		n, err := streamMetricsFile(f, sinceUnix, out)
+		if f.compressed {
+			streamedGzHours[f.hourStr] = true
+		}
+		n, err := streamMetricsFile(f, sinceUnix, out, streamedGzHours[f.hourStr])
 		written += n
 		if err != nil {
 			if gw != nil {
@@ -687,18 +706,30 @@ func ReadMetricsHistory(dir string, sinceUnix int64, compress bool, w io.Writer)
 	return written, nil
 }
 
-func streamMetricsFile(f metricsFileEntry, sinceUnix int64, w io.Writer) (int, error) {
+func streamMetricsFile(f metricsFileEntry, sinceUnix int64, w io.Writer, gzAlreadyStreamed bool) (int, error) {
+	compressed := f.compressed
 	fp, err := os.Open(f.path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil // pruned concurrently
+		// Handle concurrent :00:00 UTC hourly rotation where active .jsonl was just
+		// compressed into .jsonl.gz and removed between listMetricsFiles and os.Open.
+		if !compressed && os.IsNotExist(err) && !gzAlreadyStreamed {
+			if gzFP, gzErr := os.Open(f.path + ".gz"); gzErr == nil {
+				fp = gzFP
+				compressed = true
+				err = nil
+			}
 		}
-		return 0, err
+		if err != nil {
+			if os.IsNotExist(err) {
+				return 0, nil // pruned concurrently
+			}
+			return 0, err
+		}
 	}
 	defer fp.Close()
 
 	var r io.Reader = fp
-	if f.compressed {
+	if compressed {
 		gr, err := gzip.NewReader(fp)
 		if err != nil {
 			return 0, nil // tolerate partially rotated file gracefully

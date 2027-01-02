@@ -2838,7 +2838,22 @@ func (e *Engine) installSessionWithModeOn(sess *crypto.TransportSession, src *ne
 				preferTLSOverride = false
 			}
 		}
-		if curHealthyDirect && !newIsLAN && !preferTLSOverride {
+		protectFasterAlivePrimary := false
+		if !curHealthyDirect && !newIsLAN && !preferTLSOverride && curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
+			curPrimaryDP := ps.directPaths[curPrimaryKey]
+			existingNewDP := ps.directPaths[newPathKey]
+			if curPrimaryDP != nil && e.isDirectPathAliveLocked(ps, curPrimaryDP, now) {
+				if existingNewDP != nil && (e.isPathLatencyExcessiveLocked(existingNewDP, curPrimaryDP) ||
+					(curPrimaryDP.rttMs > 0 && existingNewDP.rttMs > curPrimaryDP.rttMs*2 && (curPrimaryDP.largeOK || !existingNewDP.largeOK))) {
+					protectFasterAlivePrimary = true
+				} else if !newIsTLS && curPrimaryDP.transport == "udp" &&
+					curPrimaryDP.isProven(now, e.pathMinProvenBytes, e.pathMinProvenPkts, e.pathMinSurvivalAge) &&
+					curPrimaryDP.largeFailStreak < largeProbeFailThreshold {
+					protectFasterAlivePrimary = true
+				}
+			}
+		}
+		if (curHealthyDirect || protectFasterAlivePrimary) && !newIsLAN && !preferTLSOverride {
 			if curPrimaryKey != "" && newPathKey != "" && newPathKey != curPrimaryKey {
 				// Always apply PQ WGPairPSK symmetrically on both primary and standby handshakes!
 				// In multi-path mode, Node A's primary (e.g. TLS) is often Node B's standby (UDP primary),
@@ -3353,10 +3368,32 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 								(obsPS.remoteCtrlPort > 0 && uint16(src.Port) != obsPS.remoteCtrlPort)) {
 							strayNonPrimaryUDP = true
 						}
+						// Also ignore non-primary competing UDP paths when this peer already has
+						// a different alive primary UDP path (e.g. slower secondary public IP or
+						// transparent forwarder must not overwrite ObservedEndpoint).
+						if !strayNonPrimaryUDP && obsPS.directSession != nil && obsPS.directSession.tlsChannelID == "" {
+							primKey := directPathKeyForSession(obsPS.directSession)
+							srcKey := directPathKey(src, "")
+							if primKey != "" && srcKey != "" && srcKey != primKey {
+								if primDP := obsPS.directPaths[primKey]; primDP != nil && e.isDirectPathAliveLocked(obsPS, primDP, nowObs) {
+									strayNonPrimaryUDP = true
+								}
+							}
+						}
 					}
 				}
 				obsStale := e.observedEndpoint == "" || e.observedEndpointAt.IsZero() || nowObs.Sub(e.observedEndpointAt) > observedEndpointStaleTTL
-				if obsStale || (!srcExcessive && !strayNonPrimaryUDP) {
+				// On static-port / public nodes where a fresh observedEndpoint already matches
+				// our local ControlPort, do not let a foreign-port observation (e.g. CGNAT
+				// mirror or asymmetric forwarder) overwrite the primary observedEndpoint.
+				preserveStaticPort := false
+				if !obsStale && e.cfg.ControlPort > 0 && e.observedEndpoint != "" {
+					if curAP, errCur := netip.ParseAddrPort(e.observedEndpoint); errCur == nil &&
+						curAP.Port() == e.cfg.ControlPort && ap.Port() != e.cfg.ControlPort {
+						preserveStaticPort = true
+					}
+				}
+				if obsStale || (!srcExcessive && !strayNonPrimaryUDP && !preserveStaticPort) {
 					e.observedEndpoint = cleanObs
 					e.observedEndpointAt = nowObs
 				}
@@ -5716,7 +5753,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			tlsFallbackIntv = powerSaveIdleDirectRecoveryIntv
 		}
 		hasHealthyTLS := e.hasHealthyTLSPathLocked(ps, now)
-		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && !hasHealthyTLS &&
+		needTLSFallback := len(ps.tlsEndpoints) > 0 && !directIsLANNow && !hasHealthyTLS && !peerVeryLongOffline &&
 			!(e.cfg.PowerSave && ps.lastSeen.IsZero() && now.Sub(e.startedAt) > 45*time.Second) && (
 			(!directCtrlHealthy && tlsCooldownReady && (ps.directFailStreak >= 3 || directLargeDegraded || ps.directSession == nil)) ||
 				(ps.linkMode == "relay" && tlsCooldownReady) ||
