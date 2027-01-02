@@ -465,11 +465,11 @@ func TestAggregateFarRTTFlowletAndSpillover(t *testing.T) {
 		{path: []crypto.Key{r1}, firstHop: r1, key: "relay:" + r1.Short(), scoreMs: 110, rawRTTMs: 110},
 	}
 
-	// Push sustained high throughput (300 KiB/s across 20s so 15s EWMA exceeds aggCrossRelayBwThreshold=128 KiB/s).
+	// Push sustained high throughput (400 KiB/s across 20s so 15s EWMA exceeds aggCrossRelayBwThreshold=256 KiB/s).
 	tCur := now
 	for s := 0; s < 20; s++ {
 		tCur = tCur.Add(time.Second)
-		ps.wgTxBw.observeDelta(300*1024, 1.0, tCur)
+		ps.wgTxBw.observeDelta(400*1024, 1.0, tCur)
 	}
 	ps.lastWGDataAt = tCur
 
@@ -502,12 +502,35 @@ func TestAggregateFarRTTFlowletAndSpillover(t *testing.T) {
 		t.Fatalf("expected both direct and relay to receive flowlets across 60ms gaps, got direct=%d relay=%d", directFlowlets, relayFlowlets)
 	}
 
-	// 3. Severe congestion on primary direct (RTT inflates 40ms -> 70ms = 1.75x): immediate spillover even at 1ms gap!
+	// 3. Severe congestion on primary direct (RTT inflates 40ms -> 70ms = 1.75x): immediate whole-flowlet
+	//    spillover to uncongested relay WITHOUT per-packet interleaving across the large RTT gap!
 	dpDirect.rttMs = 70
 	pSpill := eng.selectAggregateOutboundLocked(dest, ps, "direct-nat", nil, 1200, false, tCur.Add(1*time.Millisecond))
-	if pSpill.schedMode != "spillover" {
-		t.Fatalf("expected immediate congestion spillover mode when primary inflates 1.75x, got %s", pSpill.schedMode)
+	if pSpill.schedMode != "spillover" || pSpill.primary == nil || pSpill.primary.kind != aggLegRelay {
+		t.Fatalf("expected immediate whole-flowlet congestion spillover onto uncongested relay, got mode=%s prim=%v", pSpill.schedMode, pSpill.primary)
 	}
+	// Subsequent tight packets in the same burst stay pinned on that uncongested relay (zero reordering!).
+	for i := 0; i < 10; i++ {
+		tCur = tCur.Add(1 * time.Millisecond)
+		pFollow := eng.selectAggregateOutboundLocked(dest, ps, "direct-nat", nil, 1200, false, tCur)
+		if pFollow.primary == nil || pFollow.primary.key != pSpill.primary.key {
+			t.Fatalf("spillover burst pkt %d unexpectedly interleaved (%s -> %v)", i, pSpill.primary.key, pFollow.primary)
+		}
+	}
+
+	// 3b. If the extra relay itself becomes congested (e.g. 3Mbps ali saturated: 55ms -> 80ms = 1.45x),
+	//     it MUST NOT be borrowed as an extra aggregation leg for other peers!
+	dpR.rttMs = 80
+	if rl := eng.buildRelayAggLegLocked(dest, ps.aggRelayPaths[0], 1200, false, true, tCur); rl != nil {
+		t.Fatalf("congested extra relay must NOT be borrowed as an aggregation leg, got %+v", rl)
+	}
+	dpR.rttMs = 55
+	// Same-LAN / behind-NAT peer must also NOT be borrowed as an extra aggregation relay!
+	rps.peerBehindNAT = true
+	if rl := eng.buildRelayAggLegLocked(dest, ps.aggRelayPaths[0], 1200, false, true, tCur); rl != nil {
+		t.Fatalf("behind-NAT relay must NOT be borrowed as an extra aggregation leg, got %+v", rl)
+	}
+	rps.peerBehindNAT = false
 
 	// 4. LAN healthy peer & PowerSave peer must NOT warm extra relay circuits
 	ps.peerPowerSave = true

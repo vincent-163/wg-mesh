@@ -15,11 +15,12 @@ const (
 
 	// Relative latency thresholds (ZERO absolute millisecond cutoffs so both 10ms fiber
 	// and 600ms satellite links operate purely by relative ratio):
-	//  - Near-RTT paths (<= 1.35x minRTT) share packets directly via SWRR without risking
-	//    severe inner-TCP out-of-order 3-DupACK slowdowns.
-	//  - Far-RTT paths (> 1.35x and <= 3.0x best cost) participate via Flowlet gap switching
-	//    and congestion spillover so idle/uncongested single flows stay on the shortest path.
-	aggNearRTTRatioPct   = 135 // 1.35x of minRTT
+	//  - Near-RTT paths (<= 1.20x minRTT) share packets directly via SWRR without risking
+	//    inner-TCP out-of-order 3-DupACK slowdowns.
+	//  - Far-RTT paths (> 1.20x and <= 3.0x best cost) NEVER interleave per-packet with
+	//    faster legs; they participate ONLY via Flowlet switching (whole-burst transfer)
+	//    and congestion failover so single TCP flows stay strictly in-order.
+	aggNearRTTRatioPct   = 120 // 1.20x of minRTT
 	aggMaxRelayCostRatio = 3   // exclude relays >3x worse than best effective cost
 
 	// Congestion detection thresholds (purely relative for RTT inflation + TLS queue fill + loss):
@@ -34,15 +35,15 @@ const (
 	aggActiveTrafficWindow      = 2 * time.Minute
 	aggCircuitWarmupBwThreshold = 16 * 1024  // 16 KiB/s (~128 Kbps) warms up parallel relay circuits
 	aggDirectBwThreshold        = 64 * 1024  // 64 KiB/s (~512 Kbps) activates healthy multi-direct SWRR
-	aggCrossRelayBwThreshold    = 128 * 1024 // 128 KiB/s (~1 Mbps) allows direct+relay aggregation
+	aggCrossRelayBwThreshold    = 256 * 1024 // 256 KiB/s (~2 Mbps) allows direct+relay Flowlet aggregation
 	aggDirectPromoteBwThreshold = 256 * 1024 // 256 KiB/s (~2 Mbps) promotes native direct -> loopback proxy
 	aggLatchDuration            = 5 * time.Minute
 
 	// Flowlet switching parameters for large-RTT-gap paths:
-	aggMinFlowletGap    = 15 * time.Millisecond
-	aggMaxFlowletPkts   = 32
-	aggMaxFlowletBytes  = 48 * 1024
-	aggMinViableWRatio  = 0.05 // ignore legs >20x lower weight than best
+	aggMinFlowletGap   = 15 * time.Millisecond
+	aggMaxFlowletPkts  = 64
+	aggMaxFlowletBytes = 96 * 1024
+	aggMinViableWRatio = 0.05 // ignore legs >20x lower weight than best
 )
 
 // aggRelayPath caches one node-disjoint relay path and its per-peer aggregation state.
@@ -253,17 +254,39 @@ func (e *Engine) selectAggregateRelayPathsWithFirstLocked(
 		if len(path) == 0 {
 			break
 		}
-		if i == 0 {
-			bestRelayLoss = lossRate
-			if refBestCost <= 0 || (score > 0 && score < refBestCost) {
-				refBestCost = score
-			}
-		} else {
+		if i > 0 {
 			if refBestCost > 0 && score > refBestCost*aggMaxRelayCostRatio {
 				break
 			}
 			if lossRate >= 0.25 && lossRate > bestRelayLoss+0.05 {
 				continue
+			}
+			// Never recruit behind-NAT or same-LAN peers as extra parallel aggregation relays:
+			// a same-LAN peer shares the exact same physical broadband uplink (zero extra capacity
+			// plus an extra hop & NAT penalty). Only public non-NAT relays provide independent WAN paths.
+			hasNATRelay := false
+			for _, r := range path {
+				if rps := e.peers[r]; rps != nil {
+					if e.isPeerBehindNATForRoutingLocked(r, rps, now) ||
+						(rps.directSession != nil && rps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(rps.directSession.remoteAddr)) {
+						hasNATRelay = true
+						break
+					}
+				} else if lsa, okL := e.lsas[r]; okL && lsa != nil && lsa.behindNAT {
+					hasNATRelay = true
+					break
+				}
+			}
+			if hasNATRelay {
+				for _, r := range path {
+					excluded[r] = struct{}{}
+				}
+				continue
+			}
+		} else {
+			bestRelayLoss = lossRate
+			if refBestCost <= 0 || (score > 0 && score < refBestCost) {
+				refBestCost = score
 			}
 		}
 
@@ -526,6 +549,18 @@ func (e *Engine) buildRelayAggLegLocked(
 	}
 	if loss >= 0.05 {
 		severe = true
+	}
+	// Never borrow an already-congested or behind-NAT relay as an EXTRA aggregation leg
+	// (protects rate-limited relays like 3Mbps ali from being saturated by other peers' overflow
+	// and avoids same-LAN NAT hairpinning).
+	if requireCircuit {
+		if e.isPeerBehindNATForRoutingLocked(firstHop, rps, now) ||
+			(rps.directSession != nil && rps.directSession.tlsChannelID == "" && e.isPrivateLANAddr(rps.directSession.remoteAddr)) {
+			return nil
+		}
+		if cong || loss >= 0.02 {
+			return nil
+		}
 	}
 	// If first-hop relay is carrying heavy traffic AND experiencing RTT inflation or queue fill,
 	// scale down its incremental weight so parallel uncongested relays absorb overflow smoothly.
@@ -1016,28 +1051,20 @@ func (e *Engine) selectAggregateOutboundLocked(
 		return plan
 	}
 
-	// Tier 1: Multiple near-RTT legs (<= 1.35x minRTT) -> direct per-packet SWRR aggregation!
-	// If all near legs are severely congested and uncongested far legs exist, expand SWRR to include
-	// the best uncongested far leg for immediate congestion spillover!
-	if len(nearPool) >= 2 || (allNearSevere && len(farPool) > 0) {
+	// Tier 1: Multiple near-RTT legs (<= 1.20x minRTT) -> direct per-packet SWRR aggregation!
+	// Far-RTT legs (> 1.20x minRTT) are NEVER mixed into per-packet SWRR (even under severe
+	// congestion) because interleaving packets across large RTT gaps triggers inner-TCP 3-DupACK
+	// reordering collapse; instead, when all near legs are severely congested we fall through to
+	// Tier 2 Flowlet switching so whole bursts move cleanly to an uncongested far leg in-order!
+	if len(nearPool) >= 2 && !(allNearSevere && len(farPool) > 0) {
 		pool := nearPool
-		schedMode := "swrr"
-		if allNearSevere && len(farPool) > 0 {
-			for _, fl := range farPool {
-				if !fl.severeCong {
-					pool = append(pool, fl)
-					schedMode = "spillover"
-					break
-				}
-			}
-		}
 		prim, alt := pickSWRRLeg(pool)
 		plan.primary = prim
 		plan.spillover = alt
 		if plan.spillover == nil && len(farPool) > 0 {
 			plan.spillover = farPool[0]
 		}
-		plan.schedMode = schedMode
+		plan.schedMode = "swrr"
 		plan.activeLegs = len(pool)
 		// Redundant backup ONLY when chosen direct leg is degraded while alternate direct leg is healthy.
 		if prim.kind == aggLegDirect && prim.dp != nil && plan.spillover != nil && plan.spillover.kind == aggLegDirect && plan.spillover.dp != nil {
@@ -1054,10 +1081,10 @@ func (e *Engine) selectAggregateOutboundLocked(
 		return plan
 	}
 
-	// Tier 2: Single fast primary leg + 1 or more far-RTT backup legs (> 1.35x minRTT).
-	// Use Flowlet gap switching so tight bursts of a single TCP flow stay strictly in-order on one
-	// leg, while new flowlets (or bursts exceeding the per-flowlet cap) distribute across legs by
-	// congestion-aware SWRR without causing 3-DupACK reordering storms!
+	// Tier 2: Large-RTT-gap Flowlet switching (or whole-flowlet congestion spillover when all near
+	// legs are severely congested and an uncongested far leg is available).
+	// Tight bursts of a single TCP flow stay strictly pinned in-order on one leg; new flowlets
+	// (or immediate relief when the pinned leg becomes severely congested) switch whole bursts cleanly!
 	primLeg := nearPool[0]
 	bestFar := farPool[0]
 	flowletGap := computeDynamicFlowletGap(primLeg.rttMs, bestFar.rttMs)
@@ -1075,16 +1102,53 @@ func (e *Engine) selectAggregateOutboundLocked(
 		}
 	}
 
-	needNewFlowlet := curPinned == nil ||
+	// When all near legs are severely congested and uncongested far legs exist, prefer switching
+	// the whole flowlet cleanly onto the uncongested far pool (mode="spillover") instead of
+	// interleaving per-packet across a large RTT gap.
+	var flowletPool []*aggLeg
+	schedMode := "flowlet"
+	if allNearSevere {
+		for _, fl := range farPool {
+			if !fl.severeCong {
+				flowletPool = append(flowletPool, fl)
+			}
+		}
+		if len(flowletPool) > 0 {
+			schedMode = "spillover"
+		}
+	}
+	if len(flowletPool) == 0 {
+		flowletPool = viable
+	}
+
+	pinnedInPool := false
+	if curPinned != nil {
+		for _, l := range flowletPool {
+			if l == curPinned {
+				pinnedInPool = true
+				break
+			}
+		}
+	}
+
+	needNewFlowlet := !pinnedInPool ||
 		curPinned.severeCong ||
 		pktGap >= flowletGap ||
 		ps.aggFlowletPkts >= aggMaxFlowletPkts ||
 		ps.aggFlowletBytes >= aggMaxFlowletBytes
 
 	if needNewFlowlet {
-		chosen, alt := pickSWRRLeg(viable)
+		chosen, alt := pickSWRRLeg(flowletPool)
 		plan.primary = chosen
 		plan.spillover = alt
+		if plan.spillover == nil {
+			for _, l := range viable {
+				if l != chosen {
+					plan.spillover = l
+					break
+				}
+			}
+		}
 		ps.aggFlowletKey = chosen.key
 		ps.aggFlowletPkts = 1
 		ps.aggFlowletBytes = uint64(pktLen)
@@ -1099,7 +1163,7 @@ func (e *Engine) selectAggregateOutboundLocked(
 		ps.aggFlowletPkts++
 		ps.aggFlowletBytes += uint64(pktLen)
 	}
-	plan.schedMode = "flowlet"
+	plan.schedMode = schedMode
 	plan.activeLegs = len(viable)
 	ps.aggLastPktAt = now
 	ps.aggSchedMode = plan.schedMode
