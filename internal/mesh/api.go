@@ -71,6 +71,7 @@ type DirectPathStatus struct {
 	LargeOK         bool    `json:"large_ok"`
 	AgeSeconds      int64   `json:"age_seconds"`
 	RTTMs           int64   `json:"rtt_ms"`
+	MinRTTMs        int64   `json:"min_rtt_ms,omitempty"`
 	LossPct         float64 `json:"loss_pct,omitempty"`
 	FastLossPct     float64 `json:"fast_loss_pct,omitempty"`
 	SlowLossPct     float64 `json:"slow_loss_pct,omitempty"`
@@ -82,6 +83,22 @@ type DirectPathStatus struct {
 	ConsecDataBytes uint64  `json:"consec_data_bytes"`
 	ConsecDataPkts  uint64  `json:"consec_data_pkts"`
 	FailStreak      int     `json:"fail_streak,omitempty"`
+}
+
+// AggPathStatus summarizes one path participating in Option-A multipath bandwidth aggregation.
+type AggPathStatus struct {
+	Kind         string  `json:"kind"` // "direct-udp", "direct-tls", or "relay"
+	Key          string  `json:"key"`
+	RTTMs        int64   `json:"rtt_ms"`
+	MinRTTMs     int64   `json:"min_rtt_ms,omitempty"`
+	LossPct      float64 `json:"loss_pct,omitempty"`
+	Weight       float64 `json:"weight,omitempty"`
+	Congested    bool    `json:"congested,omitempty"`
+	InflateRatio float64 `json:"inflate_ratio,omitempty"`
+	TLSQueueFill float64 `json:"tls_queue_fill,omitempty"`
+	CircuitReady bool    `json:"circuit_ready,omitempty"`
+	TxBytes      uint64  `json:"tx_bytes,omitempty"`
+	TxPkts       uint64  `json:"tx_pkts,omitempty"`
 }
 
 type PeerStatus struct {
@@ -98,6 +115,8 @@ type PeerStatus struct {
 	TLSEndpoints    []string           `json:"tls_endpoints,omitempty"`
 	TLSSNI          string             `json:"tls_sni,omitempty"`
 	DirectPaths     []DirectPathStatus `json:"direct_paths,omitempty"`
+	AggMode         string             `json:"agg_mode,omitempty"`
+	AggPaths        []AggPathStatus    `json:"agg_paths,omitempty"`
 	DirectReachable   bool     `json:"direct_reachable"`
 	DirectRTTMs       int64    `json:"direct_rtt_ms"`
 	DirectLossPct     float64  `json:"direct_loss_pct,omitempty"`

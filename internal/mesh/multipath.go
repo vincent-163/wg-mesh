@@ -60,6 +60,8 @@ type directPath struct {
 	lastPongAt         time.Time
 	lastLargePongAt    time.Time
 	rttMs              int64
+	minRTTMs           int64
+	minRTTAt           time.Time
 	rttSpikeStreak     int
 	lastSpikeConfirmAt time.Time
 	txBytes            uint64
@@ -1211,18 +1213,16 @@ func (e *Engine) directPathPacketWeightLocked(dp *directPath, pktLen int, now ti
 	}
 	weight = 1000.0 * (delivery * delivery) / rttMs
 
+	inflateRatio := 1.0
+	if dp.minRTTMs > 0 && dp.rttMs > dp.minRTTMs {
+		inflateRatio = float64(dp.rttMs) / float64(dp.minRTTMs)
+	}
 	if dp.transport == "tls" {
 		if m := e.tlsMgr.Load(); m != nil && dp.tlsChannelID != "" {
 			tlsFill = m.ChannelQueueFillRatio(dp.tlsChannelID)
-			if tlsFill >= 0.75 {
-				scale := 1.0 - 0.75*tlsFill
-				if scale < 0.25 {
-					scale = 0.25
-				}
-				weight *= scale
-			}
 		}
 	}
+	weight *= congestionWeightScale(inflateRatio, tlsFill)
 	return weight, mtuBlocked, tlsFill
 }
 
@@ -1370,7 +1370,7 @@ func (e *Engine) selectOutboundDirectPathsForPacketLocked(
 		(cands[0].dp.transport == "tls" || cands[0].dp.remoteAddr == nil || !e.isPrivateLANIP(cands[0].dp.remoteAddr.IP)) &&
 		(cands[1].dp.transport == "tls" || cands[1].dp.remoteAddr == nil || !e.isPrivateLANIP(cands[1].dp.remoteAddr.IP))
 	dualSched := nonLANPair &&
-		(e.isDualDirectActiveLocked(ps, now) || (bestTLS != nil && bestTLS.tlsFill >= 0.75))
+		(e.isDualDirectActiveLocked(ps, now) || (bestTLS != nil && bestTLS.tlsFill >= aggTLSFillMild))
 
 	if dualSched {
 		maxW := cands[0].weight

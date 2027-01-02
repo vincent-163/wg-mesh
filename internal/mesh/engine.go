@@ -417,6 +417,15 @@ type peerState struct {
 	lastLinkSwitch   time.Time
 	linkSwitchCount  int
 	registeredAcked  bool
+
+	// Option-A multipath bandwidth aggregation & Flowlet state
+	aggRelayPaths   []*aggRelayPath
+	aggLastPktAt    time.Time
+	aggFlowletKey   string
+	aggFlowletPkts  int
+	aggFlowletBytes uint64
+	aggSchedMode    string
+	aggLatchUntil   time.Time
 }
 
 type relayCandidate struct {
@@ -4331,6 +4340,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					staleRTT := matchedDP.lastPongAt.IsZero() || nowPong.Sub(matchedDP.lastPongAt) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
 					newRTT, needConfirm := updateEWMAWithSpikeDamping(matchedDP.rttMs, rtt, staleRTT, &matchedDP.rttSpikeStreak)
 					matchedDP.rttMs = newRTT
+					matchedDP.observeBaselineRTT(rtt, nowPong)
 					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave || rtt > 2500) &&
 						(matchedDP.lastSpikeConfirmAt.IsZero() || nowPong.Sub(matchedDP.lastSpikeConfirmAt) >= 20*time.Second) {
 						matchedDP.lastSpikeConfirmAt = nowPong
@@ -4366,6 +4376,7 @@ func (e *Engine) handleControlMsgOn(fromPub crypto.Key, fromPQID crypto.Key, src
 					staleRTT := matchedDP.lastPongAt.IsZero() || nowPong.Sub(matchedDP.lastPongAt) > e.peerDirectPongTimeoutLocked(ps)+5*time.Second
 					newRTT, needConfirm := updateEWMAWithSpikeDamping(matchedDP.rttMs, rtt, staleRTT, &matchedDP.rttSpikeStreak)
 					matchedDP.rttMs = newRTT
+					matchedDP.observeBaselineRTT(rtt, nowPong)
 					if needConfirm && (e.cfg.PowerSave || ps.peerPowerSave || rtt > 2500) &&
 						(matchedDP.lastSpikeConfirmAt.IsZero() || nowPong.Sub(matchedDP.lastSpikeConfirmAt) >= 20*time.Second) {
 						matchedDP.lastSpikeConfirmAt = nowPong
@@ -4856,13 +4867,9 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	var nativeWGProven bool
 	var activeEP string
 	var directEnteredAt time.Time
-	var backupDirectAddr *net.UDPAddr
-	var backupTLSChan string
-	var spilloverDirectAddr *net.UDPAddr
-	var spilloverTLSChan string
-	var primaryPathKey string
-	var backupPathKey string
-	var spilloverPathKey string
+	var plan aggDispatchPlan
+	isWGHandshake := isWireGuardHandshakePayload(wgPacket)
+	validWG := isValidWireGuardPacket(wgPacket)
 	if ok {
 		mode = ps.linkMode
 		relayPub = ps.activeRelay
@@ -4887,54 +4894,95 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			directCtrlHealthy = now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak < 4
 			curHealthyLAN = destTLSChan == "" && e.isPrivateLANAddr(ps.directSession.remoteAddr) && now.Sub(ps.lastDirectPong) < e.peerDirectPongTimeoutLocked(ps) && ps.directFailStreak == 0
 		}
-		if primaryDP, backupDP, spillDP := e.selectOutboundDirectPathsForPacketLocked(ps, len(wgPacket), isWireGuardHandshakePayload(wgPacket), now); primaryDP != nil {
-			destDirectAddr = primaryDP.remoteAddr
-			destTLSChan = primaryDP.tlsChannelID
-			primaryPathKey = primaryDP.key
-			if backupDP != nil {
-				backupDirectAddr = backupDP.remoteAddr
-				backupTLSChan = backupDP.tlsChannelID
-				backupPathKey = backupDP.key
-			}
-			if spillDP != nil && (backupDP == nil || spillDP.key != backupDP.key) {
-				spilloverDirectAddr = spillDP.remoteAddr
-				spilloverTLSChan = spillDP.tlsChannelID
-				spilloverPathKey = spillDP.key
-			}
-		}
 		if ws, hasWG := e.wgStatsCache[destPub.Base64()]; hasWG && ws.Endpoint != "" && !isLoopbackEndpoint(ws.Endpoint) &&
 			!ws.LatestHandshake.IsZero() && now.Sub(ws.LatestHandshake) < 2*time.Minute {
 			nativeWGProven = true
 		}
+
+		// Resolve loopback direct-mode fallback inside the same lock so Option-A aggregation can
+		// evaluate direct + multi-relay legs in a single lock acquisition.
+		if mode == "direct" {
+			if curHealthyLAN && !e.localNativeWGBlocked && !peerNativeWGUnavailable && nativeWGProven {
+				e.mu.Unlock()
+				return
+			}
+			if !e.localNativeWGBlocked && !peerNativeWGUnavailable && activeEP != "" && !isLoopbackEndpoint(activeEP) && now.Sub(directEnteredAt) < 5*time.Second {
+				e.mu.Unlock()
+				return
+			}
+			if !lastBoundRelay.IsZero() {
+				relayPub = lastBoundRelay
+				relayPath = []crypto.Key{relayPub}
+				mode = "relay"
+			} else if directCtrlHealthy && destTLSChan != "" {
+				mode = "direct-tls"
+			} else if directCtrlHealthy && destDirectAddr != nil {
+				mode = "direct-nat"
+			} else {
+				mode = "relay"
+			}
+		}
+
+		if mode == "relay" {
+			if relayPub.IsZero() && !lastBoundRelay.IsZero() {
+				relayPub = lastBoundRelay
+				relayPath = []crypto.Key{relayPub}
+			}
+			if len(relayPath) == 0 {
+				if bestPath, _, _ := e.selectBestRelayPathLocked(destPub, now); len(bestPath) > 0 {
+					relayPath = bestPath
+					relayPub = bestPath[0]
+				}
+			}
+		}
+
+		if destRawCap && validWG && (mode == "direct-tls" || mode == "direct-nat" || mode == "relay") {
+			plan = e.selectAggregateOutboundLocked(destPub, ps, mode, relayPath, len(wgPacket), isWGHandshake, now)
+		}
 	}
 	e.mu.Unlock()
 
-	// Only drop stale loopback packets right after upgrading to a real non-loopback direct endpoint (or proven healthy LAN WG).
-	// If kernel WG itself roamed a peer onto <loopbackIP>:<proxyPort> (after verifying full WG AEAD on an incoming
-	// 0x0A/0x0C packet!), we MUST forward the reply instead of blackholing asymmetric direct<->direct-nat/relay peers!
-	if mode == "direct" {
-		if curHealthyLAN && !e.localNativeWGBlocked && !peerNativeWGUnavailable && nativeWGProven {
-			return
+	if destRawCap && validWG && plan.primary != nil {
+		// Trigger async relay circuit open/refresh if the selected or spillover relay leg needs one.
+		if plan.primary.kind == aggLegRelay && plan.primary.needCircuitReq && len(plan.primary.relayPath) > 0 {
+			pathCopy := cloneKeySlice(plan.primary.relayPath)
+			go e.requestRelayCircuitPath(pathCopy, destPub)
 		}
-		if !e.localNativeWGBlocked && !peerNativeWGUnavailable && activeEP != "" && !isLoopbackEndpoint(activeEP) && now.Sub(directEnteredAt) < 5*time.Second {
-			return
+		if plan.spillover != nil && plan.spillover.kind == aggLegRelay && plan.spillover.needCircuitReq && len(plan.spillover.relayPath) > 0 {
+			pathCopy := cloneKeySlice(plan.spillover.relayPath)
+			go e.requestRelayCircuitPath(pathCopy, destPub)
 		}
-		if !lastBoundRelay.IsZero() {
-			relayPub = lastBoundRelay
-			mode = "relay"
-		} else if directCtrlHealthy && destTLSChan != "" {
-			mode = "direct-tls"
-		} else if directCtrlHealthy && destDirectAddr != nil {
-			mode = "direct-nat"
-		} else {
-			mode = "relay"
-		}
-	}
 
-	if mode == "direct-tls" || mode == "direct-nat" {
-		if destRawCap && (destDirectAddr != nil || destTLSChan != "") && isValidWireGuardPacket(wgPacket) {
-			// Single-layer direct-nat (UDP) or direct-tls (REALITY-PSK TLS-TCP): [1B 0x0A][raw WG packet]
-			needLen := crypto.RawDirectWGHdrSize + len(wgPacket)
+		sendAggLeg := func(leg *aggLeg) (bool, int) {
+			if leg == nil {
+				return false, 0
+			}
+			if leg.kind == aggLegDirect {
+				if leg.directAddr == nil && leg.directTLS == "" {
+					return false, 0
+				}
+				needLen := crypto.RawDirectWGHdrSize + len(wgPacket)
+				var raw []byte
+				var bp *[]byte
+				if needLen <= 2048 {
+					bp = rawPktPool.Get().(*[]byte)
+					raw = (*bp)[:needLen]
+				} else {
+					raw = make([]byte, needLen)
+				}
+				raw[0] = crypto.PacketRawDirectWG
+				copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
+				okSend := e.sendDirectDataPlane(leg.directAddr, leg.directTLS, 0, raw)
+				if bp != nil {
+					rawPktPool.Put(bp)
+				}
+				return okSend, needLen
+			}
+			// Relay fast path: [1B 0x0B][4B secret fwdCircuitID LE][raw WG packet]
+			if leg.fwdID == 0 || (leg.directAddr == nil && leg.directTLS == "") {
+				return false, 0
+			}
+			needLen := crypto.RawRelayWGHdrSize + len(wgPacket)
 			var raw []byte
 			var bp *[]byte
 			if needLen <= 2048 {
@@ -4943,49 +4991,73 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 			} else {
 				raw = make([]byte, needLen)
 			}
-			raw[0] = crypto.PacketRawDirectWG
-			copy(raw[crypto.RawDirectWGHdrSize:], wgPacket)
-			sentPrimary := e.sendDirectDataPlane(destDirectAddr, destTLSChan, 0, raw)
-			sentSpillover := false
-			if !sentPrimary && (spilloverDirectAddr != nil || spilloverTLSChan != "") {
-				sentSpillover = e.sendDirectDataPlane(spilloverDirectAddr, spilloverTLSChan, 0, raw)
-			}
-			sentBackup := false
-			if backupDirectAddr != nil || backupTLSChan != "" {
-				sentBackup = e.sendDirectDataPlane(backupDirectAddr, backupTLSChan, 0, raw)
-			}
+			raw[0] = crypto.PacketRawRelayFwd
+			binary.LittleEndian.PutUint32(raw[1:crypto.RawRelayWGHdrSize], leg.fwdID)
+			copy(raw[crypto.RawRelayWGHdrSize:], wgPacket)
+			okSend := e.sendDirectDataPlane(leg.directAddr, leg.directTLS, leg.fwdID, raw)
 			if bp != nil {
 				rawPktPool.Put(bp)
 			}
-			if sentPrimary || sentSpillover || sentBackup {
-				if primaryPathKey != "" || spilloverPathKey != "" || backupPathKey != "" {
-					txNow := time.Now()
-					pktLen := uint64(len(wgPacket))
-					e.mu.Lock()
+			return okSend, needLen
+		}
+
+		sentPrimary, nPrimary := sendAggLeg(plan.primary)
+		sentSpillover, nSpillover := false, 0
+		if !sentPrimary && plan.spillover != nil {
+			sentSpillover, nSpillover = sendAggLeg(plan.spillover)
+		}
+		sentBackup, nBackup := false, 0
+		if plan.dupBackup != nil && (plan.dupBackup != plan.spillover || !sentSpillover) {
+			sentBackup, nBackup = sendAggLeg(plan.dupBackup)
+		}
+
+		if sentPrimary || sentSpillover || sentBackup {
+			txNow := time.Now()
+			pktLen := uint64(len(wgPacket))
+			recordLegTx := func(leg *aggLeg, wireBytes int) {
+				if leg == nil {
+					return
+				}
+				if leg.kind == aggLegDirect && leg.directKey != "" {
 					if ps2 := e.peers[destPub]; ps2 != nil && ps2.directPaths != nil {
-						if sentPrimary && primaryPathKey != "" {
-							if dp := ps2.directPaths[primaryPathKey]; dp != nil {
-								dp.recordData(pktLen, txNow, true)
-							}
-						}
-						if sentSpillover && spilloverPathKey != "" {
-							if dp := ps2.directPaths[spilloverPathKey]; dp != nil {
-								dp.recordData(pktLen, txNow, true)
-							}
-						}
-						if sentBackup && backupPathKey != "" {
-							if dp := ps2.directPaths[backupPathKey]; dp != nil {
-								dp.recordData(pktLen, txNow, true)
-							}
+						if dp := ps2.directPaths[leg.directKey]; dp != nil {
+							dp.recordData(pktLen, txNow, true)
 						}
 					}
-					e.mu.Unlock()
+				} else if leg.kind == aggLegRelay && !leg.relayPub.IsZero() {
+					if rps := e.peers[leg.relayPub]; rps != nil {
+						rps.relayLinkBytes += uint64(wireBytes)
+					}
+					if leg.arp != nil {
+						leg.arp.txBytes += pktLen
+						leg.arp.txPkts++
+						leg.arp.lastTxAt = txNow
+					}
 				}
-				return
 			}
-			// Intentional Tail-Drop on saturated TLS/UDP data lane: never spill bulk WG packets onto the
-			// encrypted control lane via legacy FrameDirectWG (which congests control heartbeats and would
-			// wrongly mutate receiver linkMode). Upper-layer WireGuard/TCP handles packet loss natively.
+			e.mu.Lock()
+			if sentPrimary {
+				recordLegTx(plan.primary, nPrimary)
+			}
+			if sentSpillover {
+				recordLegTx(plan.spillover, nSpillover)
+			}
+			if sentBackup {
+				recordLegTx(plan.dupBackup, nBackup)
+			}
+			e.mu.Unlock()
+			return
+		}
+		// If primary was a direct leg that intentionally tail-dropped on a saturated lane (not an
+		// unbuilt relay circuit), do not spill bulk WG packets onto the encrypted control lane.
+		if plan.primary.kind == aggLegDirect {
+			return
+		}
+	}
+
+	// Legacy control-lane fallbacks for peers without rawWGCap or while a 1-hop relay circuit is still building.
+	if mode == "direct-tls" || mode == "direct-nat" {
+		if destRawCap && validWG {
 			return
 		}
 		frame := make([]byte, 1+len(wgPacket))
@@ -5009,82 +5081,6 @@ func (e *Engine) onLocalWGToRelay(destPub crypto.Key, wgPacket []byte) {
 	if relayPub.IsZero() || len(relayPath) == 0 {
 		return
 	}
-
-	// Single-layer +5B relay fast path (constant +5B for 1..4 hops, works over both UDP and REALITY-PSK TLS!):
-	// [1B 0x0B][4B secret fwdCircuitID LE][raw WG packet]
-	if destRawCap && isValidWireGuardPacket(wgPacket) {
-		now := time.Now()
-		e.mu.Lock()
-		rps := e.peers[relayPub]
-		var relayAddr *net.UDPAddr
-		var relayTLSChan string
-		var relaySpillAddr *net.UDPAddr
-		var relaySpillTLSChan string
-		var relayRawCap bool
-		if rps != nil && rps.rawWGCap {
-			relayRawCap = true
-			if prim, _, spill := e.selectOutboundDirectPathsForPacketLocked(rps, len(wgPacket), isWireGuardHandshakePayload(wgPacket), now); prim != nil {
-				relayAddr = prim.remoteAddr
-				relayTLSChan = prim.tlsChannelID
-				if spill != nil && spill != prim {
-					relaySpillAddr = spill.remoteAddr
-					relaySpillTLSChan = spill.tlsChannelID
-				}
-			} else if rps.directSession != nil && rps.directSession.sess != nil &&
-				!rps.directSession.sess.IsExpired() && (rps.directSession.remoteAddr != nil || rps.directSession.tlsChannelID != "") {
-				relayAddr = rps.directSession.remoteAddr
-				relayTLSChan = rps.directSession.tlsChannelID
-			}
-		}
-		var fwdID uint32
-		needCircuitReq := false
-		if relayRawCap && (relayAddr != nil || relayTLSChan != "") {
-			if tc, okTC := e.txRelayCircuits[txRelayCircuitKey{relayPub: relayPub, destPub: destPub}]; okTC && tc != nil && tc.fwdID != 0 && now.Sub(tc.updatedAt) < relayCircuitTTL {
-				fwdID = tc.fwdID
-				if now.Sub(tc.updatedAt) >= relayCircuitRefreshIntv {
-					needCircuitReq = true
-				}
-			} else {
-				needCircuitReq = true
-			}
-		}
-		e.mu.Unlock()
-
-		if needCircuitReq {
-			pathCopy := cloneKeySlice(relayPath)
-			go e.requestRelayCircuitPath(pathCopy, destPub)
-		}
-		if fwdID != 0 && (relayAddr != nil || relayTLSChan != "") {
-			needLen := crypto.RawRelayWGHdrSize + len(wgPacket)
-			var raw []byte
-			var bp *[]byte
-			if needLen <= 2048 {
-				bp = rawPktPool.Get().(*[]byte)
-				raw = (*bp)[:needLen]
-			} else {
-				raw = make([]byte, needLen)
-			}
-			raw[0] = crypto.PacketRawRelayFwd
-			binary.LittleEndian.PutUint32(raw[1:crypto.RawRelayWGHdrSize], fwdID)
-			copy(raw[crypto.RawRelayWGHdrSize:], wgPacket)
-			sent := e.sendDirectDataPlane(relayAddr, relayTLSChan, fwdID, raw)
-			if !sent && (relaySpillAddr != nil || relaySpillTLSChan != "") {
-				sent = e.sendDirectDataPlane(relaySpillAddr, relaySpillTLSChan, fwdID, raw)
-			}
-			if bp != nil {
-				rawPktPool.Put(bp)
-			}
-			if sent {
-				e.mu.Lock()
-				if rps, okR := e.peers[relayPub]; okR && rps != nil {
-					rps.relayLinkBytes += uint64(needLen)
-				}
-				e.mu.Unlock()
-				return
-			}
-		}
-	}
-
 	if len(relayPath) == 1 {
 		frame := encodeRelayFrame(FrameRelayWGForward, destPub, wgPacket)
 		e.sendRawFrameToPeer(relayPub, frame, true)
@@ -5260,7 +5256,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 
 	for _, pk := range peerPubs {
 		e.mu.Lock()
-		bestRelayPath, bestRelayScore, _, bestRelayLoss := e.selectBestRelayPathWithLossLocked(pk, now)
+		bestRelayPath, bestRelayScore, bestRelayRawRTT, bestRelayLoss := e.selectBestRelayPathWithLossLocked(pk, now)
 		var bestRelay crypto.Key
 		if len(bestRelayPath) > 0 {
 			bestRelay = bestRelayPath[0]
@@ -5269,6 +5265,14 @@ func (e *Engine) probeAndEvaluateLinks() {
 		if !ok {
 			e.mu.Unlock()
 			continue
+		}
+		// Refresh node-disjoint relay candidates for Option-A bandwidth aggregation on active non-PowerSave peers,
+		// reusing the already-computed first-best relay path to avoid a redundant Dijkstra pass.
+		if !e.cfg.PowerSave && !ps.peerPowerSave && ps.rawWGCap && len(bestRelayPath) > 0 &&
+			(ps.ip != "" || ps.directSession != nil || ps.relayedSession != nil) {
+			ps.aggRelayPaths = e.selectAggregateRelayPathsWithFirstLocked(pk, maxAggRelayPaths, bestRelayPath, bestRelayScore, bestRelayRawRTT, bestRelayLoss, now)
+		} else {
+			ps.aggRelayPaths = nil
 		}
 
 		// 1. Probe ALL concurrent direct paths (UDP & REALITY-PSK TLS) in ps.directPaths independently,
@@ -5944,6 +5948,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			directEffCost = effectiveEdgeCostMs(ps.directRTTMs, directLoss)
 		}
 		dualDirectActive := !directIsLAN && e.isDualDirectActiveLocked(ps, now)
+		aggDirectRequested := !directIsLAN && e.shouldAggregateNativeDirectLocked(pk, ps, now)
 		if dualDirectActive {
 			if _, bestL, bestEff, okBest := e.bestDirectPathMetricsLocked(ps, now); okBest {
 				directLoss = bestL
@@ -6007,10 +6012,10 @@ func (e *Engine) probeAndEvaluateLinks() {
 				}
 				continue
 			}
-			if directCtrlHealthy && (directWGBlocked || dualDirectActive) {
-				// Native :51820 blocked by NAT OR non-exclusive dual-transport (UDP+TLS) active-active
-				// mode enabled: route via local loopback proxy so per-packet RTT/loss scheduler can
-				// dispatch every packet across both UDP and TLS without mutual exclusion!
+			if directCtrlHealthy && (directWGBlocked || dualDirectActive || aggDirectRequested) {
+				// Native :51820 blocked by NAT OR non-exclusive dual-transport / bandwidth-aggregation
+				// mode enabled: route via local loopback proxy so per-packet SWRR & Flowlet scheduler
+				// can dispatch across UDP, TLS, and node-disjoint relays without mutual exclusion!
 				e.mu.Unlock()
 				localProxyEP, err := e.relays.GetOrCreate(pk)
 				if err == nil {
@@ -6030,6 +6035,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 						reason := "nat_wg_port_blocked"
 						if dualDirectActive && !directWGBlocked {
 							reason = "dual_direct_multipath"
+						} else if aggDirectRequested && !directWGBlocked {
+							reason = "bandwidth_aggregation"
 						}
 						log.Printf("[link] peer=%s (%s) SWITCH direct -> %s (endpoint=%s, rtt=%dms, reason=%s)",
 							pk.Short(), ps2.ip, ps2.linkMode, localProxyEP, ps2.directRTTMs, reason)
@@ -6109,7 +6116,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 			}
 			// 1. If the active direct session is already a healthy, large-packet-verified UDP session
 			//    (e.g. rotated after TLS degraded, or upgraded to LAN), switch linkMode cleanly to UDP.
-			if directCtrlHealthy && !directIsTLS && !e.cfg.PreferTLSWAN && !dualDirectActive && ps.directLargeOK && ps.directOKStreak >= 2 && cooldownPassed {
+			if directCtrlHealthy && !directIsTLS && !e.cfg.PreferTLSWAN && !dualDirectActive && !aggDirectRequested && ps.directLargeOK && ps.directOKStreak >= 2 && cooldownPassed {
 				directEP := e.computeDirectWGEndpointLocked(ps)
 				if !directWGBlocked && (directEP != "" || (passiveRoaming && nativeWGProven)) {
 					ps.linkMode = "direct"
@@ -6415,8 +6422,8 @@ func (e *Engine) probeAndEvaluateLinks() {
 				continue
 			}
 			// 2. Upgrade back to 1-layer native kernel direct WG when unblocked (LAN, public peer, verified Cone NAT, or proven roaming),
-			//    UNLESS non-exclusive dual-transport (UDP+TLS) active-active scheduling is engaged (which needs the loopback proxy).
-			if directCtrlHealthy && !directWGBlocked && !dualDirectActive && (nativeWGProven || (ps.directOKStreak >= 2 && cooldownPassed)) {
+			//    UNLESS non-exclusive dual-transport or active bandwidth aggregation is engaged (which needs the loopback proxy).
+			if directCtrlHealthy && !directWGBlocked && !dualDirectActive && !aggDirectRequested && (nativeWGProven || (ps.directOKStreak >= 2 && cooldownPassed)) {
 				directEP := e.computeDirectWGEndpointLocked(ps)
 				if directEP != "" || (passiveRoaming && nativeWGProven) {
 					ps.linkMode = "direct"
@@ -6658,7 +6665,7 @@ func (e *Engine) probeAndEvaluateLinks() {
 					continue
 				}
 				directEP := e.computeDirectWGEndpointLocked(ps)
-				if directWGBlocked || dualDirectActive || (directEP == "" && !(passiveRoaming && nativeWGProven)) {
+				if directWGBlocked || dualDirectActive || aggDirectRequested || (directEP == "" && !(passiveRoaming && nativeWGProven)) {
 					// Upgrade relay -> direct-nat (P2P over NAT-punched UDP :51821, keeping same local proxy socket!)
 					e.mu.Unlock()
 					localProxyEP, err := e.relays.GetOrCreate(pk)
@@ -6837,18 +6844,40 @@ func (e *Engine) probeAndEvaluateLinks() {
 	nowRefresh := time.Now()
 	e.mu.Lock()
 	for pk, ps := range e.peers {
-		if ps.linkMode == "relay" && !ps.activeRelay.IsZero() && ps.rawWGCap {
-			if e.cfg.PowerSave && (ps.lastWGDataAt.IsZero() || nowRefresh.Sub(ps.lastWGDataAt) > powerSaveWGActiveWindow) {
-				continue
+		if !ps.rawWGCap {
+			continue
+		}
+		queuedFirst := make(map[crypto.Key]struct{})
+		if ps.linkMode == "relay" && !ps.activeRelay.IsZero() {
+			if !e.cfg.PowerSave || (!ps.lastWGDataAt.IsZero() && nowRefresh.Sub(ps.lastWGDataAt) <= powerSaveWGActiveWindow) {
+				path := cloneKeySlice(ps.activeRelayPath)
+				if len(path) == 0 {
+					path = []crypto.Key{ps.activeRelay}
+				}
+				k := txRelayCircuitKey{relayPub: path[0], destPub: pk}
+				tc, ok := e.txRelayCircuits[k]
+				if !ok || tc.fwdID == 0 || nowRefresh.Sub(tc.updatedAt) >= relayCircuitRefreshIntv {
+					circuitsToRefresh = append(circuitsToRefresh, circuitRefreshJob{destPub: pk, path: path})
+					queuedFirst[path[0]] = struct{}{}
+				}
 			}
-			path := cloneKeySlice(ps.activeRelayPath)
-			if len(path) == 0 {
-				path = []crypto.Key{ps.activeRelay}
-			}
-			k := txRelayCircuitKey{relayPub: path[0], destPub: pk}
-			tc, ok := e.txRelayCircuits[k]
-			if !ok || tc.fwdID == 0 || nowRefresh.Sub(tc.updatedAt) >= relayCircuitRefreshIntv {
-				circuitsToRefresh = append(circuitsToRefresh, circuitRefreshJob{destPub: pk, path: path})
+		}
+		// Option-A bandwidth aggregation: proactively warm/refresh node-disjoint backup relay circuits
+		// ONLY for active or congested non-LAN, non-PowerSave peers (zero overhead on idle/LAN/PowerSave peers).
+		if e.shouldWarmupAggregateRelaysLocked(ps, nowRefresh) {
+			for _, arp := range ps.aggRelayPaths {
+				if arp == nil || len(arp.path) == 0 {
+					continue
+				}
+				if _, dup := queuedFirst[arp.firstHop]; dup {
+					continue
+				}
+				k := txRelayCircuitKey{relayPub: arp.firstHop, destPub: pk}
+				tc, ok := e.txRelayCircuits[k]
+				if !ok || tc.fwdID == 0 || nowRefresh.Sub(tc.updatedAt) >= relayCircuitRefreshIntv {
+					circuitsToRefresh = append(circuitsToRefresh, circuitRefreshJob{destPub: pk, path: cloneKeySlice(arp.path)})
+					queuedFirst[arp.firstHop] = struct{}{}
+				}
 			}
 		}
 	}
@@ -7858,6 +7887,7 @@ func (e *Engine) Status() StatusSnapshot {
 						LargeOK:         dp.largeOK,
 						AgeSeconds:      ageSec,
 						RTTMs:           dp.rttMs,
+						MinRTTMs:        dp.minRTTMs,
 						LossPct:         lossFloatToPct1(dpLoss),
 						FastLossPct:     lossFloatToPct1(dp.loss.fastRate()),
 						SlowLossPct:     lossFloatToPct1(dp.loss.slowRate()),
@@ -7881,6 +7911,12 @@ func (e *Engine) Status() StatusSnapshot {
 					return dps[i].Key < dps[j].Key
 				})
 				st.DirectPaths = dps
+			}
+			if ps.aggSchedMode != "" {
+				st.AggMode = ps.aggSchedMode
+			}
+			if aggPaths := e.buildPeerAggPathStatusesLocked(pk, ps, nowStPeer); len(aggPaths) > 0 {
+				st.AggPaths = aggPaths
 			}
 		}
 		if ws, ok := wgStats[b.PublicKey]; ok {

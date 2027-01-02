@@ -609,9 +609,23 @@ func (e *Engine) selectBestRelayPathLocked(targetPub crypto.Key, now time.Time) 
 // are naturally avoided even when their raw RTT appears low.
 // Returns (relayPath, compositeScoreMs, rawRTTMs, endToEndLossRate).
 func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now time.Time) ([]crypto.Key, int64, int64, float64) {
+	return e.selectBestRelayPathWithExclusionsLocked(targetPub, nil, now)
+}
+
+// selectBestRelayPathWithExclusionsLocked is the core loss-aware Dijkstra relay path finder,
+// optionally excluding relay nodes in `excluded` so selectAggregateRelayPathsLocked can discover
+// strictly node-disjoint parallel relay paths for bandwidth aggregation.
+func (e *Engine) selectBestRelayPathWithExclusionsLocked(targetPub crypto.Key, excluded map[crypto.Key]struct{}, now time.Time) ([]crypto.Key, int64, int64, float64) {
 	selfPub := e.wgMgr.PublicKey()
 	if targetPub.IsZero() || targetPub == selfPub {
 		return nil, 0, 0, 0
+	}
+	isExcluded := func(k crypto.Key) bool {
+		if len(excluded) == 0 {
+			return false
+		}
+		_, ok := excluded[k]
+		return ok
 	}
 	ps := e.peers[targetPub]
 	e.clearExpiredRelayPenaltiesLocked(ps, now)
@@ -659,7 +673,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 
 	// 1. Direct neighbors of selfPub (potential first relay R1).
 	for rPub, rps := range e.peers {
-		if rPub == selfPub || rPub == targetPub || rps == nil {
+		if rPub == selfPub || rPub == targetPub || rps == nil || isExcluded(rPub) {
 			continue
 		}
 		if !e.isDirectNeighborRelayEligibleLocked(rps, now, 5*time.Second) {
@@ -717,11 +731,11 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 
 	// 3. Fresh LSA edges for all relay-capable nodes (enables 1..4 relay hops!).
 	for origin, lsa := range e.lsas {
-		if lsa == nil || origin == selfPub || origin == targetPub || now.Sub(lsa.receivedAt) > lsaTTL || !lsa.allowRelay {
+		if lsa == nil || origin == selfPub || origin == targetPub || isExcluded(origin) || now.Sub(lsa.receivedAt) > lsaTTL || !lsa.allowRelay {
 			continue
 		}
 		for _, ed := range lsa.edges {
-			if ed.peerPub == selfPub || ed.peerPub == origin {
+			if ed.peerPub == selfPub || ed.peerPub == origin || (ed.peerPub != targetPub && isExcluded(ed.peerPub)) {
 				continue
 			}
 			rtt := ed.rttMs
@@ -882,7 +896,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 	}
 
 	// Fallback 1: recently observed inbound multi-hop path whose first hop is healthy!
-	if e.inboundMultiHopPaths != nil {
+	if len(excluded) == 0 && e.inboundMultiHopPaths != nil {
 		if ent, ok := e.inboundMultiHopPaths[targetPub]; ok && now.Sub(ent.lastSeen) <= inboundMultiHopTTL && len(ent.relays) >= 1 {
 			first := ent.relays[0]
 			if rps, okR := e.peers[first]; okR && e.isDirectNeighborRelayEligibleLocked(rps, now, 5*time.Second) {
@@ -901,7 +915,7 @@ func (e *Engine) selectBestRelayPathWithLossLocked(targetPub crypto.Key, now tim
 
 	// Fallback 2: recently active relayedSession first hop if healthy AND relay still has fresh evidence
 	// of reaching targetPub (never resurrect 1-hour-dead offline peers into permanent fake relay loops!).
-	if ps != nil && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() &&
+	if len(excluded) == 0 && ps != nil && ps.relayedSession != nil && !ps.relayedSession.viaRelay.IsZero() &&
 		now.Sub(ps.relayedSession.lastUsed) <= lsaTTL {
 		rp := ps.relayedSession.viaRelay
 		if rps, ok := e.peers[rp]; ok && e.isDirectNeighborRelayEligibleLocked(rps, now, 5*time.Second) {
