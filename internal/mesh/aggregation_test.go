@@ -769,3 +769,69 @@ func TestAggregateMultiRelayEndToEndPacketDelivery(t *testing.T) {
 		t.Fatalf("expected 2 active agg_paths with non-zero TxPkts, got %+v", aggStatus)
 	}
 }
+
+// TestAggregateViableSingleLegNeverPanics is a regression test for the netcup-us panic where
+// len(legs)>=2 and dualDirectActive=true, but filtering out a near-blackhole leg (<5% of best weight)
+// leaves len(viable)==1 and len(farPool)==0; selectAggregateOutboundLocked MUST fall back cleanly
+// to single-leg dispatch with spillover without indexing farPool[0].
+func TestAggregateViableSingleLegNeverPanics(t *testing.T) {
+	psk, err := crypto.GeneratePSK()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := NewEngine(Config{
+		PSK:      psk,
+		Hostname: "agg-single-viable",
+		Subnet:   "192.168.37.0/24",
+		StateDir: t.TempDir(),
+		DryRunWG: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+
+	peer := makeTestKey(77)
+	ps := eng.getOrCreatePeerLocked(peer)
+	ps.ip = "192.168.37.9"
+	ps.rawWGCap = true
+	ps.linkMode = "direct-nat"
+	ps.udpLastUnstableAt = now.Add(-10 * time.Second)
+	ps.tlsLastUnstableAt = now.Add(-10 * time.Second)
+
+	udpSess := &activeSession{
+		sess:       &crypto.TransportSession{RemotePub: peer, LocalIndex: 701, IsPQFull: true, CreatedAt: now},
+		remoteAddr: &net.UDPAddr{IP: net.IPv4(59, 110, 138, 44), Port: 51831},
+		isDirect:   true,
+		lastUsed:   now,
+	}
+	tlsSess := &activeSession{
+		sess:         &crypto.TransportSession{RemotePub: peer, LocalIndex: 702, IsPQFull: true, CreatedAt: now},
+		tlsChannelID: "out:59.110.138.44:443",
+		isDirect:     true,
+		lastUsed:     now,
+	}
+	dpUDP, _ := eng.upsertDirectPathLocked(ps, udpSess, now)
+	dpTLS, _ := eng.upsertDirectPathLocked(ps, tlsSess, now)
+	dpUDP.rttMs = 220
+	dpUDP.minRTTMs = 220
+	dpUDP.largeOK = true
+	dpUDP.lastPongAt = now
+	dpUDP.loss.observe(true, 1.0, now)
+	dpUDP.loss.observe(false, 9.0, now) // 10% loss (not spotless, so skips spotless early return!)
+
+	dpTLS.rttMs = 350
+	dpTLS.minRTTMs = 220
+	dpTLS.largeOK = true
+	dpTLS.lastPongAt = now
+	dpTLS.failStreak = 3 // clamps loss >= 85% -> weight < 5% of UDP -> filtered out of viable!
+	ps.directSession = udpSess
+	ps.lastDirectPong = now
+
+	plan := eng.selectAggregateOutboundLocked(peer, ps, "direct-nat", nil, 1200, false, now)
+	if plan.primary == nil || plan.primary.dp != dpUDP || plan.spillover == nil || plan.spillover.dp != dpTLS || plan.schedMode != "single" {
+		t.Fatalf("expected clean single-leg fallback with spillover, got %+v", plan)
+	}
+}

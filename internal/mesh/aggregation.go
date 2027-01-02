@@ -968,6 +968,16 @@ func (e *Engine) selectAggregateOutboundLocked(
 	if len(viable) == 0 {
 		viable = legs[:1]
 	}
+	if len(viable) == 1 {
+		plan.primary = viable[0]
+		plan.spillover = legs[1]
+		plan.schedMode = "single"
+		plan.activeLegs = 1
+		ps.aggLastPktAt = now
+		ps.aggFlowletKey = viable[0].key
+		ps.aggSchedMode = plan.schedMode
+		return plan
+	}
 
 	// Protect spotless uncongested primary from lossy/unstable degraded alternates.
 	if legs[0].spotless {
@@ -1080,6 +1090,23 @@ func (e *Engine) selectAggregateOutboundLocked(
 		}
 		ps.aggLastPktAt = now
 		ps.aggFlowletKey = prim.key
+		ps.aggSchedMode = plan.schedMode
+		return plan
+	}
+
+	// Defensive guard: if no far-RTT leg exists (e.g. only 1 viable leg remained), stay on nearPool[0].
+	if len(farPool) == 0 {
+		plan.primary = nearPool[0]
+		for _, l := range legs {
+			if l != plan.primary {
+				plan.spillover = l
+				break
+			}
+		}
+		plan.schedMode = "single"
+		plan.activeLegs = 1
+		ps.aggLastPktAt = now
+		ps.aggFlowletKey = plan.primary.key
 		ps.aggSchedMode = plan.schedMode
 		return plan
 	}
