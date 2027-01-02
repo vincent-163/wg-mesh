@@ -40,9 +40,10 @@ const (
 	aggLatchDuration            = 5 * time.Minute
 
 	// Flowlet switching parameters for large-RTT-gap paths:
+	// True Flowlet switching ONLY changes legs across a real inter-packet silence gap (>= deltaRTT/2)
+	// or on severe congestion/failure, NEVER mid-burst by packet-count cap, so continuous single-stream
+	// TCP never suffers packet overtaking / 3-DupACK cwnd collapse.
 	aggMinFlowletGap   = 15 * time.Millisecond
-	aggMaxFlowletPkts  = 64
-	aggMaxFlowletBytes = 96 * 1024
 	aggMinViableWRatio = 0.05 // ignore legs >20x lower weight than best
 )
 
@@ -846,19 +847,21 @@ func (e *Engine) selectAggregateOutboundLocked(
 
 		// Consider adding ready node-disjoint relay circuits alongside direct paths when:
 		//  - non-LAN, non-PowerSave, rawWGCap
-		//  - AND either a direct path is congested/degraded OR sustained high throughput is flowing.
+		//  - AND either ALL direct legs are congested/degraded (no clean uncongested direct path
+		//    left — avoid spilling clean direct-tls onto a small relay merely because UDP has loss)
+		//    OR sustained high throughput is flowing (>= aggCrossRelayBwThreshold).
 		if !isLAN && !powerSave && ps.rawWGCap && len(ps.aggRelayPaths) > 0 {
-			anyDirectCong := false
+			allDirectCong := len(directLegs) > 0
 			var bestDirectRTT int64
 			for _, dl := range directLegs {
-				if dl.congested || dl.degraded {
-					anyDirectCong = true
+				if !dl.congested && !dl.degraded {
+					allDirectCong = false
 				}
 				if dl.rttMs > 0 && (bestDirectRTT == 0 || dl.rttMs < bestDirectRTT) {
 					bestDirectRTT = dl.rttMs
 				}
 			}
-			allowCrossRelay := anyDirectCong || txBw >= aggCrossRelayBwThreshold
+			allowCrossRelay := allDirectCong || txBw >= aggCrossRelayBwThreshold
 			if allowCrossRelay {
 				for _, arp := range ps.aggRelayPaths {
 					if arp == nil || len(arp.path) == 0 {
@@ -867,7 +870,7 @@ func (e *Engine) selectAggregateOutboundLocked(
 					if bestDirectRTT > 0 && arp.rawRTTMs > bestDirectRTT*aggMaxRelayCostRatio {
 						continue
 					}
-					if !anyDirectCong && arp.lossRate >= 0.05 {
+					if !allDirectCong && arp.lossRate >= 0.05 {
 						continue
 					}
 					rl := e.buildRelayAggLegLocked(destPub, arp, pktLen, isWGHandshake, true, now)
@@ -1131,11 +1134,11 @@ func (e *Engine) selectAggregateOutboundLocked(
 		}
 	}
 
+	// True Flowlet boundary: only switch when pinned leg is gone/severely congested OR a real
+	// silence gap >= flowletGap has elapsed (in-flight burst drained -> strictly zero TCP reordering!).
 	needNewFlowlet := !pinnedInPool ||
 		curPinned.severeCong ||
-		pktGap >= flowletGap ||
-		ps.aggFlowletPkts >= aggMaxFlowletPkts ||
-		ps.aggFlowletBytes >= aggMaxFlowletBytes
+		pktGap >= flowletGap
 
 	if needNewFlowlet {
 		chosen, alt := pickSWRRLeg(flowletPool)

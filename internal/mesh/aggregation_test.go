@@ -473,17 +473,18 @@ func TestAggregateFarRTTFlowletAndSpillover(t *testing.T) {
 	}
 	ps.lastWGDataAt = tCur
 
-	// 1. Tight burst of 12 packets separated by 1ms (< flowletGap=35ms): MUST stay pinned to 1 leg (zero reordering!)
+	// 1. Continuous burst of 200 packets separated by 1ms (< flowletGap=35ms): MUST stay strictly pinned
+	//    to 1 leg for the entire continuous stream (zero mid-burst reordering / zero 3-DupACK collapse!).
 	firstPlan := eng.selectAggregateOutboundLocked(dest, ps, "direct-nat", nil, 1200, false, tCur)
 	if firstPlan.schedMode != "flowlet" || firstPlan.primary == nil {
 		t.Fatalf("expected flowlet mode for 40ms direct vs 110ms relay, got %s", firstPlan.schedMode)
 	}
 	pinnedKey := firstPlan.primary.key
-	for i := 1; i < 12; i++ {
+	for i := 1; i < 200; i++ {
 		tCur = tCur.Add(1 * time.Millisecond)
 		p := eng.selectAggregateOutboundLocked(dest, ps, "direct-nat", nil, 1200, false, tCur)
 		if p.primary.key != pinnedKey {
-			t.Fatalf("tight burst pkt %d switched leg (%s -> %s), risking TCP reordering!", i, pinnedKey, p.primary.key)
+			t.Fatalf("continuous burst pkt %d switched leg mid-stream (%s -> %s), risking TCP reordering!", i, pinnedKey, p.primary.key)
 		}
 	}
 
