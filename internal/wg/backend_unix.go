@@ -20,6 +20,9 @@ type platformBackend struct{}
 
 // Close releases platform resources (no-op on Unix where kernel wg interface persists).
 func (m *Manager) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
 	return nil
 }
 
@@ -95,6 +98,9 @@ func (m *Manager) runWG(args []string, stdin string) ([]byte, error) {
 func (m *Manager) Sync(peers []PeerSpec) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
 
 	sort.Slice(peers, func(i, j int) bool {
 		return peers[i].AllowedIP < peers[j].AllowedIP

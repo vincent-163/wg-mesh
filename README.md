@@ -27,9 +27,25 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full cryptographic specification, p
 
 ## Prerequisites
 
-- Linux with WireGuard support (in-kernel `wireguard` module or `wireguard-go`)
+### Linux
+
+- Kernel WireGuard (`wireguard` module) or `wireguard-go`
 - `wg` (`wireguard-tools`) and `ip` (`iproute2`) in `PATH`
-- Go 1.26+ (for building from source)
+
+### Windows
+
+- Embedded userspace WireGuard (no separate `wg` install required)
+- `wintun` driver; run elevated when creating the tunnel adapter
+
+### macOS
+
+- **No kernel WireGuard module**; wg-mesh embeds **wireguard-go** and creates a **`utun`** interface (same model as the official macOS WireGuard app)
+- System **`ifconfig`** assigns the mesh IPv4 address, MTU `1376`, and brings the interface up; **`route`** installs a `-net` route for the mesh CIDR via the `utun` interface (macOS does not infer this from the address alone)
+- **Does not require** a separate `wireguard-go` binary or `wg` in `PATH` for normal operation (the static binary bundles userspace WireGuard)
+- Run with **root** (`sudo`) to create `utun` and configure addresses
+- Default `--iface` is **`utun`** (auto-picks a free `utunN`); you may pin a slot with e.g. `--iface utun5`
+
+Go 1.26+ is required when building from source on all platforms.
 
 ## Build
 
@@ -37,7 +53,7 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full cryptographic specification, p
 # Build for current host (static binary, CGO_ENABLED=0)
 make build
 
-# Cross-compile for Linux amd64, arm64, and riscv64
+# Cross-compile for Linux, Windows, and macOS (amd64/arm64)
 make build-all
 
 # Run the full test suite with the Go race detector
